@@ -412,6 +412,8 @@ func TestRunVerify_ExpectedSignerMismatchFailsClosed(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		t.Fatalf("expected JSON report on expected-signer failure: %v (stdout=%q)", err, stdout.String())
 	}
+
+	assertExpectedEvidenceFailureStableAndText(t, bundlePath, otherPublicKey, head)
 }
 
 func TestRunVerify_ExpectedHeadMismatchFailsClosed(t *testing.T) {
@@ -432,6 +434,63 @@ func TestRunVerify_ExpectedHeadMismatchFailsClosed(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "expected final head") || !strings.Contains(stderr.String(), "does not match bundle head") {
 		t.Fatalf("stderr = %q, want expected-final-head mismatch", stderr.String())
+	}
+
+	assertExpectedEvidenceFailureStableAndText(t, bundlePath, publicKey, wrongHead)
+}
+
+// assertExpectedEvidenceFailureStableAndText asserts that both machine-readable
+// contracts fail closed when an operator-supplied expected signer or head does
+// not match: the stable report must not say pass:true, and the terminal report
+// must print FAIL rather than PASS.
+func assertExpectedEvidenceFailureStableAndText(t *testing.T, bundlePath, expectedSigner, expectedHead string) {
+	t.Helper()
+
+	var structuredOut bytes.Buffer
+	var structuredErr bytes.Buffer
+	if code := runVerify([]string{
+		"--bundle", bundlePath,
+		"--expected-signer", expectedSigner,
+		"--expected-head", expectedHead,
+		"--format", "json",
+	}, &structuredOut, &structuredErr); code != exitIntegrityFailure {
+		t.Fatalf("stable exit = %d, want %d (stderr=%q)", code, exitIntegrityFailure, structuredErr.String())
+	}
+
+	var stable verifypkg.VerifierReport
+	if err := json.Unmarshal(structuredOut.Bytes(), &stable); err != nil {
+		t.Fatalf("decode stable report: %v (stdout=%q)", err, structuredOut.String())
+	}
+	if stable.Pass {
+		t.Fatal("stable report pass=true on expected-evidence mismatch")
+	}
+	if stable.GateResult.Pass {
+		t.Fatal("stable gate_result.pass=true on expected-evidence mismatch")
+	}
+	found := false
+	for _, failure := range stable.Failures {
+		if failure.Kind == "expected_evidence_mismatch" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("stable failures = %+v, want expected_evidence_mismatch", stable.Failures)
+	}
+
+	var textOut bytes.Buffer
+	var textErr bytes.Buffer
+	if code := runVerify([]string{
+		"--bundle", bundlePath,
+		"--expected-signer", expectedSigner,
+		"--expected-head", expectedHead,
+	}, &textOut, &textErr); code != exitIntegrityFailure {
+		t.Fatalf("text exit = %d, want %d (stderr=%q)", code, exitIntegrityFailure, textErr.String())
+	}
+	if !strings.Contains(textOut.String(), "Verification: FAIL") || strings.Contains(textOut.String(), "Verification: PASS") {
+		t.Fatalf("text report does not fail closed:\n%s", textOut.String())
+	}
+	if !strings.Contains(textOut.String(), "Expected Evidence") {
+		t.Fatalf("text report lacks expected-evidence section:\n%s", textOut.String())
 	}
 }
 
@@ -1236,5 +1295,120 @@ func TestRunVerify_SchemaOutput(t *testing.T) {
 		if got := info.Mode().Perm(); got != 0o600 {
 			t.Fatalf("schema file mode=%#o, want 0600", got)
 		}
+	}
+}
+
+func TestRunVerify_ExpectedMismatchReportDoesNotPass(t *testing.T) {
+	bundlePath := writeVerifyTestBundle(t, buildCLIPrivilegedToolActionBundle(t))
+	keyPath, publicKey := writeVerifyTestKeypair(t)
+	signVerifyTestBundle(t, bundlePath, keyPath)
+	wrongHead := strings.Repeat("0", 64)
+
+	var structured bytes.Buffer
+	var structuredErr bytes.Buffer
+	exitCode := runVerify([]string{"--bundle", bundlePath, "--format", "json", "--expected-signer", publicKey, "--expected-head", wrongHead}, &structured, &structuredErr)
+	if exitCode != exitIntegrityFailure {
+		t.Fatalf("structured exit = %d, want %d", exitCode, exitIntegrityFailure)
+	}
+	var stable verifypkg.VerifierReport
+	if err := json.Unmarshal(structured.Bytes(), &stable); err != nil {
+		t.Fatalf("decode stable report: %v (stdout=%q)", err, structured.String())
+	}
+	if stable.Pass {
+		t.Fatal("stable report pass=true on expected-head mismatch")
+	}
+	if stable.GateResult.Pass {
+		t.Fatal("stable gate_result.pass=true on expected-head mismatch")
+	}
+	found := false
+	for _, failure := range stable.Failures {
+		if failure.Kind == "expected_evidence_mismatch" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("stable failures = %+v, want expected_evidence_mismatch", stable.Failures)
+	}
+
+	var text bytes.Buffer
+	var textErr bytes.Buffer
+	if code := runVerify([]string{"--bundle", bundlePath, "--expected-signer", publicKey, "--expected-head", wrongHead}, &text, &textErr); code != exitIntegrityFailure {
+		t.Fatalf("text exit = %d, want %d", code, exitIntegrityFailure)
+	}
+	if !strings.Contains(text.String(), "Verification: FAIL") || strings.Contains(text.String(), "Verification: PASS") {
+		t.Fatalf("text report does not fail closed:\n%s", text.String())
+	}
+	if !strings.Contains(text.String(), "Expected Evidence") {
+		t.Fatalf("text report lacks expected-evidence section:\n%s", text.String())
+	}
+}
+
+func TestRunVerify_ExpectedMismatchPrecedesProfileFailure(t *testing.T) {
+	b := newTestBundle(t)
+	appendTestBundleEvent(t, b, "ai.request.received", map[string]any{
+		"request_id": "req-1", "actor_id_hash": "actor-hash", "purpose_tag": "approve-change",
+	})
+	appendTestBundleEvent(t, b, "ai.action.precommit", map[string]any{
+		"action_id": "act-1", "action_type": "deploy_change", "action_parameters_digest": "params-digest",
+		"target_resource_id": "svc-1", "intended_effect": "deploy",
+	})
+	bundlePath := writeVerifyTestBundle(t, b)
+	keyPath, publicKey := writeVerifyTestKeypair(t)
+	signVerifyTestBundle(t, bundlePath, keyPath)
+
+	var stdout, stderr bytes.Buffer
+	exitCode := runVerify([]string{"--bundle", bundlePath, "--expected-signer", publicKey, "--expected-head", strings.Repeat("0", 64)}, &stdout, &stderr)
+	if exitCode != exitIntegrityFailure {
+		t.Fatalf("exit = %d, want %d (stderr=%q)", exitCode, exitIntegrityFailure, stderr.String())
+	}
+}
+
+func TestRunVerify_ExpectedFlagsDuplicateRejected(t *testing.T) {
+	bundlePath := writeVerifyTestBundle(t, buildCLIPrivilegedToolActionBundle(t))
+	_, publicKey := writeVerifyTestKeypair(t)
+	head := strings.Repeat("a", 64)
+	for _, args := range [][]string{
+		{"--bundle", bundlePath, "--expected-head", head, "--expected-head", head},
+		{"--bundle", bundlePath, "--expected-head=" + head, "--expected-head", head},
+		{"--bundle", bundlePath, "--expected-head", head, "--expected-head=" + head},
+		{"--bundle", bundlePath, "--expected-signer", publicKey, "--expected-signer", publicKey},
+		{"--bundle", bundlePath, "--expected-signer=" + publicKey, "--expected-signer", publicKey},
+		{"--bundle", bundlePath, "--expected-signer", publicKey, "--expected-signer=" + publicKey},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runVerify(args, &stdout, &stderr); code != exitUserError {
+			t.Fatalf("duplicate flags exit = %d, want %d (stderr=%q)", code, exitUserError, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "already set") {
+			t.Fatalf("stderr = %q, want already set", stderr.String())
+		}
+	}
+}
+
+func TestRunVerify_ExpectedSignerDoesNotBindTail(t *testing.T) {
+	bundlePath := writeVerifyTestBundle(t, buildCLIPrivilegedToolActionBundle(t))
+	keyPath, publicKey := writeVerifyTestKeypair(t)
+	signVerifyTestBundle(t, bundlePath, keyPath)
+	oldHead := verifyTestBundleHead(t, bundlePath)
+
+	b, err := bundle.Load(bundlePath)
+	if err != nil {
+		t.Fatalf("load signed bundle: %v", err)
+	}
+	if err := b.Append("dev.note", map[string]any{"note": "unsigned tail"}); err != nil {
+		t.Fatalf("append tail: %v", err)
+	}
+	if err := b.Save(bundlePath); err != nil {
+		t.Fatalf("save tail: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := runVerify([]string{"--bundle", bundlePath, "--expected-signer", publicKey, "--expected-head", oldHead}, &stdout, &stderr); code != exitIntegrityFailure {
+		t.Fatalf("tail with old head exit = %d, want %d (stderr=%q)", code, exitIntegrityFailure, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runVerify([]string{"--bundle", bundlePath, "--expected-signer", publicKey}, &stdout, &stderr); code != exitSuccess {
+		t.Fatalf("tail with signer-only exit = %d, want %d (stderr=%q)", code, exitSuccess, stderr.String())
 	}
 }

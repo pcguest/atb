@@ -148,6 +148,13 @@ func renderVerifyTerminalReport(w io.Writer, report verifypkg.Report) {
 		}
 	}
 
+	if report.ExpectedEvidenceFailure != "" {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "Expected Evidence")
+		fmt.Fprintln(w)
+		renderer.renderLine(w, verifyOutputLine{status: verifyLineFail, text: report.ExpectedEvidenceFailure})
+	}
+
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "Verification: %s\n", renderer.renderVerificationStatus(report))
 }
@@ -574,6 +581,8 @@ func (r verifyTextRenderer) renderCASScores(w io.Writer, cas *verifypkg.CASResul
 
 func (r verifyTextRenderer) renderVerificationStatus(report verifypkg.Report) string {
 	switch {
+	case report.ExpectedEvidenceFailure != "":
+		return r.colourise("FAIL", ansiRed)
 	case !report.Integrity.ChainValid:
 		return r.colourise("FAIL", ansiRed)
 	case report.BundleSignature != nil && !report.BundleSignature.Verified:

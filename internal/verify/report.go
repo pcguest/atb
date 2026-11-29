@@ -90,6 +90,22 @@ func ReportFromVerify(r Report) VerifierReport {
 		})
 	}
 
+	// Expected evidence is an operator-supplied commitment (expected signer or
+	// final head). A mismatch is a critical failure even when the recorded
+	// obligations pass, so it must not be projected as pass:true.
+	expectedEvidenceFailure := strings.TrimSpace(r.ExpectedEvidenceFailure)
+	if expectedEvidenceFailure != "" {
+		report.Pass = false
+		report.GateResult.Pass = false
+		report.Failures = append(report.Failures, ReportFailure{
+			ID:     "expected_evidence",
+			Kind:   "expected_evidence_mismatch",
+			Detail: expectedEvidenceFailure,
+		})
+		report.ResidualRisk.Level = "Critical"
+		report.ResidualRisk.Drivers = appendUniqueStrings(report.ResidualRisk.Drivers, "expected_evidence_mismatch")
+	}
+
 	if r.CAS != nil {
 		report.CASScore = r.CAS.Overall
 		report.CASGrade = r.CAS.Grade
@@ -129,6 +145,10 @@ func ReportFromVerify(r Report) VerifierReport {
 	report.ProfileID = profile.ProfileID
 	report.ProfileVersion = profile.Version
 	report.Pass = report.GateResult.Pass
+	if expectedEvidenceFailure != "" {
+		report.Pass = false
+		report.GateResult.Pass = false
+	}
 	for _, failure := range profile.CriticalFailures {
 		report.Failures = append(report.Failures, ReportFailure(failure))
 	}
