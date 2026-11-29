@@ -156,19 +156,19 @@ func runVerifyWithConfigContext(ctx context.Context, cfg verifyCLIConfig, dryRun
 	// An expected final head is a commitment check, so a mismatch is an
 	// integrity failure. Record it and keep going long enough to emit the
 	// requested report before returning the fail-closed exit code.
-	expectedHeadFailed := false
+	expectedEvidenceDetail := ""
 	if cfg.ExpectedHead != "" {
 		actualHead := ""
 		if len(b.Records) > 0 {
 			actualHead = b.Records[len(b.Records)-1].Hash
 		}
 		if len(b.Records) == 0 || actualHead != cfg.ExpectedHead {
-			expectedHeadFailed = true
 			displayHead := actualHead
 			if displayHead == "" {
 				displayHead = "(none)"
 			}
-			fmt.Fprintf(stderr, "atb verify: expected final head %s does not match bundle head %s\n", cfg.ExpectedHead, displayHead)
+			expectedEvidenceDetail = fmt.Sprintf("expected final head %s does not match bundle head %s", cfg.ExpectedHead, displayHead)
+			fmt.Fprintf(stderr, "atb verify: %s\n", expectedEvidenceDetail)
 		}
 	}
 
@@ -199,9 +199,19 @@ func runVerifyWithConfigContext(ctx context.Context, cfg verifyCLIConfig, dryRun
 		return exitSystemError
 	}
 	verifyReport := *report
-	expectedEvidenceFailed := expectedHeadFailed
-	if cfg.ExpectedSigner != "" && !verifyExpectedSignerMatches(verifyReport.Signatures, cfg.ExpectedSigner, stderr) {
-		expectedEvidenceFailed = true
+	if cfg.ExpectedSigner != "" {
+		if ok, detail := verifyExpectedSignerMatches(verifyReport.Signatures, cfg.ExpectedSigner, stderr); !ok {
+			if expectedEvidenceDetail != "" {
+				expectedEvidenceDetail += "; " + detail
+			} else {
+				expectedEvidenceDetail = detail
+			}
+		}
+	}
+	expectedEvidenceFailed := expectedEvidenceDetail != ""
+	if expectedEvidenceFailed {
+		verifyReport.ExpectedEvidenceFailure = expectedEvidenceDetail
+		verifyReport.InformationalNotes = append(verifyReport.InformationalNotes, expectedEvidenceDetail)
 	}
 	snapshotCheckFailed := false
 	if cfg.WithSnapshotCheck {
@@ -419,6 +429,9 @@ func parseVerifyCommandArgs(args []string) (verifyCLIConfig, error) {
 		case strings.HasPrefix(arg, "--schema-out="):
 			cfg.SchemaOut = filepath.Clean(strings.TrimSpace(strings.TrimPrefix(arg, "--schema-out=")))
 		case arg == "--expected-signer":
+			if cfg.ExpectedSigner != "" {
+				return cfg, fmt.Errorf("--expected-signer already set")
+			}
 			if i+1 >= len(args) {
 				return cfg, fmt.Errorf("missing value for --expected-signer (expected base64-std Ed25519 public key)")
 			}
@@ -429,12 +442,18 @@ func parseVerifyCommandArgs(args []string) (verifyCLIConfig, error) {
 			}
 			cfg.ExpectedSigner = signer
 		case strings.HasPrefix(arg, "--expected-signer="):
+			if cfg.ExpectedSigner != "" {
+				return cfg, fmt.Errorf("--expected-signer already set")
+			}
 			signer, err := parseExpectedSigner(strings.TrimPrefix(arg, "--expected-signer="))
 			if err != nil {
 				return cfg, err
 			}
 			cfg.ExpectedSigner = signer
 		case arg == "--expected-head":
+			if cfg.ExpectedHead != "" {
+				return cfg, fmt.Errorf("--expected-head already set")
+			}
 			if i+1 >= len(args) {
 				return cfg, fmt.Errorf("missing value for --expected-head (expected 64 lowercase hex characters)")
 			}
@@ -445,6 +464,9 @@ func parseVerifyCommandArgs(args []string) (verifyCLIConfig, error) {
 			}
 			cfg.ExpectedHead = head
 		case strings.HasPrefix(arg, "--expected-head="):
+			if cfg.ExpectedHead != "" {
+				return cfg, fmt.Errorf("--expected-head already set")
+			}
 			head, err := parseExpectedHead(strings.TrimPrefix(arg, "--expected-head="))
 			if err != nil {
 				return cfg, err
@@ -571,10 +593,11 @@ func verificationExitCode(report verifypkg.Report) int {
 	return exitSuccess
 }
 
-func verifyExpectedSignerMatches(signatures []verifypkg.SignatureProvenance, expected string, stderr io.Writer) bool {
+func verifyExpectedSignerMatches(signatures []verifypkg.SignatureProvenance, expected string, stderr io.Writer) (bool, string) {
 	if len(signatures) == 0 {
-		fmt.Fprintf(stderr, "atb verify: expected signer %s but bundle has no recorded signatures\n", expected)
-		return false
+		detail := fmt.Sprintf("expected signer %s but bundle has no recorded signatures", expected)
+		fmt.Fprintf(stderr, "atb verify: %s\n", detail)
+		return false, detail
 	}
 	for _, signature := range signatures {
 		if signature.PubKey == expected {
@@ -584,10 +607,11 @@ func verifyExpectedSignerMatches(signatures []verifypkg.SignatureProvenance, exp
 		if recorded == "" {
 			recorded = "(none)"
 		}
-		fmt.Fprintf(stderr, "atb verify: signer mismatch: recorded signer %s at sequence %d does not match expected signer %s\n", recorded, signature.Sequence, expected)
-		return false
+		detail := fmt.Sprintf("signer mismatch: recorded signer %s at sequence %d does not match expected signer %s", recorded, signature.Sequence, expected)
+		fmt.Fprintf(stderr, "atb verify: %s\n", detail)
+		return false, detail
 	}
-	return true
+	return true, ""
 }
 
 func classifyVerifyBundleLoadError(err error) int {
