@@ -157,18 +157,22 @@ type ResidualRisk struct {
 
 // Report is the top-level verification output for a bundle.
 type Report struct {
-	BundlePath         string                 `json:"bundle_path"`
-	Retrospective      bool                   `json:"retrospective,omitempty"`
-	Integrity          IntegrityResult        `json:"integrity"`
-	Anchoring          AnchoringResult        `json:"anchoring"`
-	BundleSignature    *BundleSignatureResult `json:"bundle_signature,omitempty"`
-	Signatures         []SignatureProvenance  `json:"signatures,omitempty"`
-	Profiles           []ProfileResult        `json:"profiles"`
-	CAS                *CASResult             `json:"cas,omitempty"` // nil if integrity fails or no profile matched
-	InformationalNotes []string               `json:"informational_notes,omitempty"`
-	Exclusions         []string               `json:"exclusions"`
-	ProvabilityGaps    []ProvabilityGap       `json:"provability_gaps,omitempty"`
-	ResidualRisk       ResidualRisk           `json:"residual_risk"`
+	BundlePath      string                 `json:"bundle_path"`
+	Retrospective   bool                   `json:"retrospective,omitempty"`
+	Integrity       IntegrityResult        `json:"integrity"`
+	Anchoring       AnchoringResult        `json:"anchoring"`
+	BundleSignature *BundleSignatureResult `json:"bundle_signature,omitempty"`
+	// ExpectedEvidenceFailure records an operator-supplied expected signer or
+	// final head that the bundle did not satisfy. It is evidence the verifier
+	// was asked to enforce, not a property ATB can establish by itself.
+	ExpectedEvidenceFailure string                `json:"expected_evidence_failure,omitempty"`
+	Signatures              []SignatureProvenance `json:"signatures,omitempty"`
+	Profiles                []ProfileResult       `json:"profiles"`
+	CAS                     *CASResult            `json:"cas,omitempty"` // nil if integrity fails or no profile matched
+	InformationalNotes      []string              `json:"informational_notes,omitempty"`
+	Exclusions              []string              `json:"exclusions"`
+	ProvabilityGaps         []ProvabilityGap      `json:"provability_gaps,omitempty"`
+	ResidualRisk            ResidualRisk          `json:"residual_risk"`
 }
 
 var recommendationBySubScore = map[string]string{

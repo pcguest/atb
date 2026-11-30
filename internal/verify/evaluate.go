@@ -120,6 +120,11 @@ func EvaluateBundle(cfg EvaluateConfig, opts ...EvaluateOption) (*Report, error)
 		report.CAS.Grade = gradeFromScore(effective)
 	}
 
+	// Fold the authoritative verdict into the residual-risk summary so the
+	// diagnostic report already reflects signature and expected-evidence
+	// failures before any presentation projection.
+	ApplyVerdict(&report)
+
 	return &report, nil
 }
 
