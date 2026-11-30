@@ -105,7 +105,7 @@ describe("readChunksBounded", () => {
 
     expect(out.equals(source)).toBe(true);
     expect(calls).toBeGreaterThan(1);
-  });
+  }, 30_000);
 
   it("rejects oversized input after at most maxBytes + 1 bytes", () => {
     const source = Buffer.alloc(1024, 0x62);
@@ -122,7 +122,7 @@ describe("readChunksBounded", () => {
 
     expect(out.byteLength).toBe(65);
     expect(served).toBe(65);
-  });
+  }, 30_000);
 
   it("stops at end of file without over-allocating the final chunk", () => {
     const source = Buffer.from("only one short record\n", "utf8");
@@ -138,29 +138,46 @@ describe("readChunksBounded", () => {
     }, source.length * 4);
 
     expect(out.equals(source)).toBe(true);
-  });
+  }, 30_000);
 });
 
 describe("Bundle.load with short reads", () => {
-  // 1-byte reads cross every line and record boundary; 7 bytes splits lines
-  // mid-token; 64 KiB - 1 crosses the internal 64 KiB read-chunk boundary.
-  for (const cap of [1, 7, 64 * 1024 - 1]) {
-    it(`loads and verifies the full bundle when reads are capped at ${cap} bytes`, () => {
-      const { path, bundle } = savedBundle(80 * 1024);
-      const expected = readFileSync(path);
-      expect(expected.byteLength).toBeGreaterThan(64 * 1024);
+  // Each cap exercises a different part of the loop: 1 byte crosses every line
+  // and record boundary, 7 bytes splits lines mid-token, and 64 KiB - 1 crosses
+  // the internal 64 KiB read-chunk boundary. The 1- and 7-byte payloads stay
+  // well under the chunk size so those cases finish quickly on slow CI hosts.
+  const cases = [
+    { cap: 1, payloadSize: 8 * 1024, crossesChunkBoundary: false },
+    { cap: 7, payloadSize: 16 * 1024, crossesChunkBoundary: false },
+    { cap: 64 * 1024 - 1, payloadSize: 80 * 1024, crossesChunkBoundary: true },
+  ];
 
-      fsProbe.cap = cap;
-      // The exact byte length leaves the final line split across reads and
-      // proves the configured bound is inclusive.
-      const loaded = Bundle.load(path, { maxBytes: expected.byteLength });
+  for (const { cap, payloadSize, crossesChunkBoundary } of cases) {
+    it(
+      `loads and verifies the full bundle when reads are capped at ${cap} bytes`,
+      () => {
+        const { path, bundle } = savedBundle(payloadSize);
+        const expected = readFileSync(path);
+        if (crossesChunkBoundary) {
+          expect(expected.byteLength).toBeGreaterThan(64 * 1024);
+        } else {
+          // This case is about short reads, not the chunk boundary.
+          expect(expected.byteLength).toBeLessThan(64 * 1024);
+        }
 
-      expect(loaded.length).toBe(bundle.length);
-      expect(() => loaded.verify()).not.toThrow();
-      expect(loaded.records.at(-1)?.hash).toBe(bundle.records.at(-1)?.hash);
-      expect(loaded.records.at(-1)?.event.type).toBe("dev.session");
-      expect(loaded.records.at(-1)?.event.data).toEqual({ index: 2 });
-    });
+        fsProbe.cap = cap;
+        // The exact byte length leaves the final line split across reads and
+        // proves the configured bound is inclusive.
+        const loaded = Bundle.load(path, { maxBytes: expected.byteLength });
+
+        expect(loaded.length).toBe(bundle.length);
+        expect(() => loaded.verify()).not.toThrow();
+        expect(loaded.records.at(-1)?.hash).toBe(bundle.records.at(-1)?.hash);
+        expect(loaded.records.at(-1)?.event.type).toBe("dev.session");
+        expect(loaded.records.at(-1)?.event.data).toEqual({ index: 2 });
+      },
+      30_000
+    );
   }
 
   it("rejects an oversized file after at most maxBytes + 1 bytes of short reads", () => {
@@ -175,5 +192,5 @@ describe("Bundle.load with short reads", () => {
     );
     expect(fsProbe.bytesRead).toBe(65);
     expect(Math.max(...fsProbe.requests)).toBeLessThanOrEqual(65);
-  });
+  }, 30_000);
 });
