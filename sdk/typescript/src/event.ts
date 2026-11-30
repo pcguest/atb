@@ -62,6 +62,34 @@ export interface AppendIdentityOptions {
 }
 
 /**
+ * Largest absolute recorded `seq` this SDK accepts: the signed 53-bit integer
+ * range, `±(2^53 − 1)` = ±9007199254740991.
+ *
+ * A recorded sequence must be a JSON integer lexeme (optional leading `-`,
+ * digits only) whose value equals the event's expected position. The range is
+ * shared with the Python SDK so every accepted value is exactly representable
+ * as an IEEE-754 double, which is the number model used by `JSON.parse`.
+ * See docs/specification/bundle-v1.md §5.
+ */
+export const MAX_ABS_SEQ = 9007199254740991;
+
+/**
+ * @param value Unknown recorded sequence value.
+ * @returns `true` when `value` is an integer number within {@link MAX_ABS_SEQ}.
+ *
+ * This is a value-level check. It cannot distinguish the JSON lexeme `1.0`
+ * from `1`; `Bundle.load` additionally rejects non-integer lexemes in the
+ * record's top-level `event.seq` before `JSON.parse`.
+ */
+export function isRecordedSeq(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    Math.abs(value) <= MAX_ABS_SEQ
+  );
+}
+
+/**
  * Canonical acquisition string fields (all optional, omitted when unset).
  */
 const ACQUISITION_STRING_FIELDS = [
@@ -225,11 +253,13 @@ export function parseEvent(value: unknown): Event {
   }
   const raw = value as Record<string, unknown>;
   if (
-    typeof raw.seq !== "number" ||
+    !isRecordedSeq(raw.seq) ||
     typeof raw.prev_hash !== "string" ||
     typeof raw.type !== "string"
   ) {
-    throw new TypeError("event must include seq, prev_hash, and type");
+    throw new TypeError(
+      "event must include an integer seq within ±9007199254740991, prev_hash, and type"
+    );
   }
 
   const event: Event = {

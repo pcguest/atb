@@ -41,7 +41,7 @@ Each line in a bundle file is a JSON object with the following schema:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `event.seq` | integer | Sequence number within the bundle. New bundles reserve `0` for the manifest record; later records use `1..N`. |
+| `event.seq` | integer | Sequence number within the bundle. New bundles reserve `0` for the manifest record; later records use `1..N`. The recorded value must be a JSON integer lexeme (optional leading `-`, digits only) whose magnitude is at most `9007199254740991`; see §5. |
 | `event.prev_hash` | string | Hex-encoded SHA-256 hash of the preceding event |
 | `event.type` | string | Dot-namespaced event type identifier |
 | `event.hash_algo` | string (optional) | Hash algorithm identifier. Current runtimes emit `sha256`. |
@@ -345,7 +345,7 @@ To verify a bundle, a verifier must:
    a. Record the stored `event.seq` and `event.prev_hash` values.
    b. Determine the expected `seq`: `0` for the manifest record, `i` for later records in a manifest-first bundle, or `i + 1` for a legacy manifest-less bundle.
    c. Determine the expected `prev_hash`: the hash of the preceding record, or the genesis hash for the first record.
-   d. Assert that the **recorded** `event.seq` equals the expected `seq` and the **recorded** `event.prev_hash` equals the expected `prev_hash`. A verifier must reject a mismatch here; it must not simply overwrite these fields and continue.
+   d. Assert that the recorded `event.seq` is a JSON integer lexeme (optional leading `-`, digits only; no decimal point, no exponent), that its value lies within the signed 53-bit range `|seq| <= 9007199254740991`, and that it equals the expected `seq`. Assert that the recorded `event.prev_hash` equals the expected `prev_hash`. A verifier must reject a boolean, non-integral, exponent/decimal, out-of-range, or missing `event.seq`, and must not coerce it into the expected value. Rejection must happen before any reconstructed integer is hashed. This is a recorded-value check, not a claim about writer behaviour.
    e. Set `event.prev_hash` and `event.seq` to the expected values for hash computation.
    f. Compute `hash = SHA256(UTF8(prev_hash) || RFC8785(event))`.
    g. Assert that the computed hash equals the stored `hash` field.

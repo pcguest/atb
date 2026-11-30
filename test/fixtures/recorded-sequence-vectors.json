@@ -1,0 +1,53 @@
+{
+  "schema": "atb.recorded-sequence-vectors.v1",
+  "description": "Shared cross-SDK acceptance vectors for a record's top-level event.seq. raw_seq is the exact JSON token substituted for the valid integer position on the second record (a manifest-first bundle); null means the seq member is omitted. Every negative vector must be rejected, and the positive vector must verify unchanged. See docs/specification/bundle-v1.md section 5.",
+  "max_abs_seq": 9007199254740991,
+  "positive": [
+    {
+      "id": "integer-lexeme",
+      "raw_seq": "1"
+    }
+  ],
+  "negative": [
+    {
+      "id": "boolean-true",
+      "raw_seq": "true"
+    },
+    {
+      "id": "boolean-false",
+      "raw_seq": "false"
+    },
+    {
+      "id": "decimal-lexeme",
+      "raw_seq": "1.0"
+    },
+    {
+      "id": "exponent-lexeme",
+      "raw_seq": "1e0"
+    },
+    {
+      "id": "fraction",
+      "raw_seq": "1.5"
+    },
+    {
+      "id": "int64-max",
+      "raw_seq": "9223372036854775807"
+    },
+    {
+      "id": "above-safe-integer",
+      "raw_seq": "9007199254740992"
+    },
+    {
+      "id": "negative-position",
+      "raw_seq": "-1"
+    },
+    {
+      "id": "string-lexeme",
+      "raw_seq": "\"1\""
+    },
+    {
+      "id": "missing",
+      "raw_seq": null
+    }
+  ]
+}

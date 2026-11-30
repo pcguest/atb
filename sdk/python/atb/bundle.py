@@ -52,6 +52,13 @@ _UNSUPPORTED_VERSION_SENTINEL = MAX_MANIFEST_VERSION + 1
 MAX_LINE_SIZE_BYTES = 16 * 1024 * 1024
 MAX_BUNDLE_SIZE_BYTES = 512 * 1024 * 1024
 MAX_BUNDLE_RECORDS = 1_000_000
+#: Largest absolute recorded ``seq`` this SDK accepts: the signed 53-bit
+#: integer range, ``|seq| <= 9007199254740991``. A recorded sequence must be a
+#: JSON integer lexeme (optional leading ``-``, digits only) whose value equals
+#: the event's expected position. The range is shared with the TypeScript SDK
+#: so every accepted value is exactly representable as an IEEE-754 double.
+#: See docs/specification/bundle-v1.md §5.
+MAX_ABS_SEQ = 2**53 - 1
 
 # Mirrors internal/bundle/bundle.go::eventTypeRegexp. Used by the
 # in-memory append helper to surface invalid event types as ValueError
@@ -233,12 +240,21 @@ class Bundle:
             ATBVerificationError: If any event's hash does not match the
                 recomputed value, indicating tampering, or if a record's stored
                 ``seq``/``prev_hash`` does not match its expected chain value.
+                A recorded ``seq`` must be a JSON integer lexeme within the
+                signed 53-bit range (``|seq| <= 9007199254740991``); booleans,
+                floats, and out-of-range values are rejected rather than
+                coerced.
         """
         self._assert_supported_manifest_version()
         prev = GENESIS_HASH
         for i, record in enumerate(self.records):
-            event = dict(record.event)
-            stored_seq = record.event.get("seq")
+            # Validate the recorded sequence before reconstructing an event or
+            # hashing it. ``json.loads`` maps ``true``/``false`` to ``bool``
+            # and ``1.0``/``1e0``/``1.5`` to ``float``; requiring an ``int``
+            # that is not a ``bool`` and lies in the documented range rejects
+            # every non-integer lexeme instead of letting Python equality
+            # coerce it to the expected position.
+            stored_seq = _recorded_seq(record.event, i)
             stored_prev_hash = record.event.get("prev_hash")
             if i == 0 and self._has_manifest_record:
                 expected_seq = 0
@@ -246,6 +262,7 @@ class Bundle:
                 expected_seq = i
             else:
                 expected_seq = i + 1
+            event = dict(record.event)
             event["prev_hash"] = prev
             event["seq"] = expected_seq
             computed = compute_hash(event, prev)
@@ -306,7 +323,7 @@ class Bundle:
             valid = _verify_signature_record(data, raw, index)
             results.append(
                 {
-                    "sequence": int(record.event.get("seq", 0)),
+                    "sequence": _recorded_seq(record.event, index),
                     "backend": _string_field(data, "backend") or "local",
                     "key_id": _string_field(data, "key_id"),
                     "signed_at": _string_field(data, "signed_at"),
@@ -764,6 +781,42 @@ def _serialise_records(records: list[Record]) -> bytes:
         for record in records
     ]
     return b"".join(line + b"\n" for line in lines)
+
+
+def _recorded_seq(event: dict[str, Any], index: int) -> int:
+    """Return the recorded ``seq`` after enforcing the sequence contract.
+
+    The recorded value must be a JSON integer lexeme: an ``int`` that is not a
+    ``bool``, whose magnitude is at most :data:`MAX_ABS_SEQ`. Because Python
+    JSON decoding turns ``true``/``false`` into ``bool`` and ``1.0``/``1e0``/
+    ``1.5`` into ``float``, this check rejects those lexemes. A malformed value
+    is never coerced into a valid integer.
+
+    Args:
+        event: Parsed event object from a bundle record.
+        index: Zero-based record index, used in the error message.
+
+    Returns:
+        The validated recorded integer sequence.
+
+    Raises:
+        ATBVerificationError: If the recorded value is missing, not an integer,
+            a boolean, or outside the accepted range.
+    """
+    stored = event.get("seq")
+    if isinstance(stored, bool) or not isinstance(stored, int):
+        raise ATBVerificationError(
+            f"sequence mismatch at index {index}: recorded seq must be a JSON "
+            f"integer, got {stored!r}",
+            event_index=index,
+        )
+    if abs(stored) > MAX_ABS_SEQ:
+        raise ATBVerificationError(
+            f"sequence mismatch at index {index}: recorded seq {stored!r} is "
+            f"outside the accepted range \u00b1{MAX_ABS_SEQ}",
+            event_index=index,
+        )
+    return stored
 
 
 def _recorded_manifest_version(records: list[Record]) -> int | None:

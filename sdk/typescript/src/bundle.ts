@@ -16,6 +16,8 @@ import { dirname } from "node:path";
 import { derToP1363 } from "./asn1.js";
 import { decryptBundle, encryptBundle } from "./encrypt.js";
 import {
+  isRecordedSeq,
+  MAX_ABS_SEQ,
   normalizeOptionalIdentity,
   parseEvent,
   type AppendIdentityOptions,
@@ -198,6 +200,206 @@ function coerceManifestVersion(value: unknown): number | undefined {
   return undefined;
 }
 
+function skipJSONWhitespace(text: string, index: number): number {
+  while (index < text.length && /\s/.test(text[index])) {
+    index += 1;
+  }
+  return index;
+}
+
+function readJSONStringToken(
+  text: string,
+  start: number
+): { value: string; end: number } | undefined {
+  let index = start + 1;
+  while (index < text.length) {
+    const char = text[index];
+    if (char === "\\") {
+      index += 2;
+      continue;
+    }
+    if (char === '"') {
+      try {
+        return {
+          value: JSON.parse(text.slice(start, index + 1)) as string,
+          end: index + 1,
+        };
+      } catch {
+        return undefined;
+      }
+    }
+    index += 1;
+  }
+  return undefined;
+}
+
+function skipJSONValue(text: string, start: number): number | undefined {
+  const char = text[start];
+  if (char === undefined) {
+    return undefined;
+  }
+  if (char === '"') {
+    const string = readJSONStringToken(text, start);
+    return string?.end;
+  }
+  if (char === "{" || char === "[") {
+    let depth = 0;
+    let index = start;
+    while (index < text.length) {
+      const current = text[index];
+      if (current === '"') {
+        const string = readJSONStringToken(text, index);
+        if (string === undefined) {
+          return undefined;
+        }
+        index = string.end;
+        continue;
+      }
+      if (current === "{" || current === "[") {
+        depth += 1;
+      } else if (current === "}" || current === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          return index + 1;
+        }
+      }
+      index += 1;
+    }
+    return undefined;
+  }
+  let index = start;
+  while (
+    index < text.length &&
+    !",}]".includes(text[index]) &&
+    !/\s/.test(text[index])
+  ) {
+    index += 1;
+  }
+  return index;
+}
+
+function readJSONValueToken(text: string, start: number): string | undefined {
+  const char = text[start];
+  if (char === undefined) {
+    return undefined;
+  }
+  if (char === '"') {
+    const string = readJSONStringToken(text, start);
+    return string === undefined ? undefined : text.slice(start, string.end);
+  }
+  if (char === "-" || (char >= "0" && char <= "9")) {
+    let index = start;
+    while (index < text.length && /[-+0-9.eE]/.test(text[index])) {
+      index += 1;
+    }
+    return text.slice(start, index);
+  }
+  if (char === "t" || char === "f" || char === "n") {
+    let index = start;
+    while (index < text.length && /[a-zA-Z]/.test(text[index])) {
+      index += 1;
+    }
+    return text.slice(start, index);
+  }
+  return undefined;
+}
+
+function seqTokensInObject(text: string, start: number): string[] {
+  const tokens: string[] = [];
+  let index = start + 1;
+  while (index < text.length) {
+    index = skipJSONWhitespace(text, index);
+    if (text[index] === "}") {
+      return tokens;
+    }
+    if (text[index] === ",") {
+      index += 1;
+      continue;
+    }
+    if (text[index] !== '"') {
+      return tokens;
+    }
+    const key = readJSONStringToken(text, index);
+    if (key === undefined) {
+      return tokens;
+    }
+    index = skipJSONWhitespace(text, key.end);
+    if (text[index] !== ":") {
+      return tokens;
+    }
+    index = skipJSONWhitespace(text, index + 1);
+    if (key.value === "seq") {
+      const token = readJSONValueToken(text, index);
+      if (token !== undefined) {
+        tokens.push(token);
+      }
+    }
+    const next = skipJSONValue(text, index);
+    if (next === undefined) {
+      return tokens;
+    }
+    index = next;
+  }
+  return tokens;
+}
+
+/**
+ * Return the raw JSON tokens recorded for every top-level `event.seq` member
+ * of a record line, or an empty array when no such member is present.
+ *
+ * This is a deliberately narrow text scan performed before `JSON.parse`, which
+ * would normalise `1.0` and `1e0` to the number `1` and lose the distinction
+ * between an integer lexeme and a non-integer one. Only the record's top-level
+ * `event` object is inspected; numeric tokens in `event.data` (including
+ * nested objects that contain their own `seq` key) are skipped, so floats in
+ * payload data remain valid. Duplicate `seq` members are all returned, so a
+ * non-integer lexeme cannot hide behind a first integer member. A line this
+ * scanner does not recognise is left for `JSON.parse`/`parseEvent` to reject.
+ *
+ * @param line One trimmed NDJSON record line.
+ * @returns The raw `event.seq` tokens, for example `["1"]` or `["1", "1.0"]`.
+ */
+function recordedSeqTokens(line: string): string[] {
+  let index = skipJSONWhitespace(line, 0);
+  if (line[index] !== "{") {
+    return [];
+  }
+  index += 1;
+  while (index < line.length) {
+    index = skipJSONWhitespace(line, index);
+    if (line[index] === "}") {
+      return [];
+    }
+    if (line[index] === ",") {
+      index += 1;
+      continue;
+    }
+    if (line[index] !== '"') {
+      return [];
+    }
+    const key = readJSONStringToken(line, index);
+    if (key === undefined) {
+      return [];
+    }
+    index = skipJSONWhitespace(line, key.end);
+    if (line[index] !== ":") {
+      return [];
+    }
+    index = skipJSONWhitespace(line, index + 1);
+    if (key.value === "event" && line[index] === "{") {
+      return seqTokensInObject(line, index);
+    }
+    const next = skipJSONValue(line, index);
+    if (next === undefined) {
+      return [];
+    }
+    index = next;
+  }
+  return [];
+}
+
+const INTEGER_LEXEME = /^-?\d+$/;
+
 function withDerivedChain(event: Event, seq: number, prevHash: string): Event {
   const out: Event = {
     seq,
@@ -354,7 +556,10 @@ export class Bundle {
    * @throws UnsupportedManifestVersionError when the manifest version is newer
    * than this SDK supports.
    * @throws ATBVerificationError when a record hash, stored `seq`, or stored
-   * `prev_hash` does not match its expected chain value.
+   * `prev_hash` does not match its expected chain value. A recorded `seq` must
+   * be a JSON integer lexeme within the signed 53-bit range
+   * (`|seq| <= 9007199254740991`); booleans, floats, and out-of-range values
+   * are rejected rather than coerced.
    */
   verify(): VerifyResult {
     this.assertSupportedManifestVersion();
@@ -365,6 +570,16 @@ export class Bundle {
       const storedSeq = record.event.seq;
       const storedPrevHash = record.event.prev_hash;
       const seq = hasManifest ? (i === 0 ? 0 : i) : i + 1;
+      if (!isRecordedSeq(storedSeq)) {
+        throw new ATBVerificationError(
+          `sequence mismatch at index ${i}: recorded seq must be an integer within ±${MAX_ABS_SEQ}, got ${String(
+            storedSeq
+          )}`,
+          i,
+          record.hash,
+          ""
+        );
+      }
       const event = withDerivedChain(record.event, seq, prev);
       const computed = computeHash(event, prev);
       if (storedSeq !== seq) {
@@ -610,6 +825,12 @@ export class Bundle {
       if (bundle.records.length >= maxRecords) {
         throw new BundleResourceLimitError(
           `bundle exceeds maximum record count of ${maxRecords}`
+        );
+      }
+      const seqTokens = recordedSeqTokens(trimmed);
+      if (seqTokens.some((token) => !INTEGER_LEXEME.test(token))) {
+        throw new TypeError(
+          `invalid record at line ${i + 1}: event.seq must be a JSON integer lexeme, got ${seqTokens.join(", ")}`
         );
       }
       const raw = JSON.parse(trimmed) as Record<string, unknown>;
