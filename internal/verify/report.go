@@ -2,6 +2,7 @@
 package verify
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -54,19 +55,29 @@ type ResidualRiskReport struct {
 }
 
 func ReportFromVerify(r Report) VerifierReport {
+	v := r.Verdict()
+
+	// Fold verdict-critical drivers into a local copy so the stable projection
+	// matches the diagnostic report without mutating the caller's Report.
+	riskSource := r
+	riskSource.ResidualRisk.Drivers = append([]string(nil), r.ResidualRisk.Drivers...)
+	riskSource.ResidualRisk.RecommendedNextEvidence = append([]string(nil), r.ResidualRisk.RecommendedNextEvidence...)
+	applyVerdictRisk(&riskSource, v)
+
 	report := VerifierReport{
 		ReportVersion:  VerifyReportVersion,
 		BundlePath:     r.BundlePath,
 		Retrospective:  r.Retrospective,
-		IntegrityValid: r.Integrity.ChainValid,
-		GateResult:     gateResultFromVerify(r, false),
+		Pass:           v.Passed,
+		IntegrityValid: v.IntegrityValid,
+		GateResult:     gateResultFromVerdict(v),
 		Failures:       []ReportFailure{},
 		Warnings:       []string{},
 		Notes:          []string{},
 		ResidualRisk: ResidualRiskReport{
-			Level:                   r.ResidualRisk.Level,
-			Drivers:                 append([]string(nil), r.ResidualRisk.Drivers...),
-			RecommendedNextEvidence: append([]string(nil), r.ResidualRisk.RecommendedNextEvidence...),
+			Level:                   riskSource.ResidualRisk.Level,
+			Drivers:                 append([]string(nil), riskSource.ResidualRisk.Drivers...),
+			RecommendedNextEvidence: append([]string(nil), riskSource.ResidualRisk.RecommendedNextEvidence...),
 		},
 	}
 
@@ -78,7 +89,7 @@ func ReportFromVerify(r Report) VerifierReport {
 		report.Signatures = append([]SignatureProvenance(nil), r.Signatures...)
 	}
 
-	if !r.Integrity.ChainValid {
+	if !v.IntegrityValid {
 		detail := strings.TrimSpace(r.Integrity.Error)
 		if detail == "" {
 			detail = "bundle hash chain is invalid"
@@ -90,20 +101,23 @@ func ReportFromVerify(r Report) VerifierReport {
 		})
 	}
 
+	for _, failure := range v.SignatureFailures {
+		report.Failures = append(report.Failures, ReportFailure{
+			ID:     fmt.Sprintf("signature:%d", failure.Sequence),
+			Kind:   "signature_failure",
+			Detail: failure.Detail,
+		})
+	}
+
 	// Expected evidence is an operator-supplied commitment (expected signer or
 	// final head). A mismatch is a critical failure even when the recorded
 	// obligations pass, so it must not be projected as pass:true.
-	expectedEvidenceFailure := strings.TrimSpace(r.ExpectedEvidenceFailure)
-	if expectedEvidenceFailure != "" {
-		report.Pass = false
-		report.GateResult.Pass = false
+	if !v.ExpectedEvidenceMatched {
 		report.Failures = append(report.Failures, ReportFailure{
 			ID:     "expected_evidence",
 			Kind:   "expected_evidence_mismatch",
-			Detail: expectedEvidenceFailure,
+			Detail: v.ExpectedEvidenceFailure,
 		})
-		report.ResidualRisk.Level = "Critical"
-		report.ResidualRisk.Drivers = appendUniqueStrings(report.ResidualRisk.Drivers, "expected_evidence_mismatch")
 	}
 
 	if r.CAS != nil {
@@ -141,14 +155,8 @@ func ReportFromVerify(r Report) VerifierReport {
 	}
 
 	profile := r.Profiles[0]
-	report.GateResult = gateResultFromVerify(r, profile.Pass)
 	report.ProfileID = profile.ProfileID
 	report.ProfileVersion = profile.Version
-	report.Pass = report.GateResult.Pass
-	if expectedEvidenceFailure != "" {
-		report.Pass = false
-		report.GateResult.Pass = false
-	}
 	for _, failure := range profile.CriticalFailures {
 		report.Failures = append(report.Failures, ReportFailure(failure))
 	}
@@ -171,17 +179,16 @@ func ReportFromVerifyWithBundle(r Report, b *bundle.Bundle) VerifierReport {
 	return report
 }
 
-func gateResultFromVerify(r Report, profilePass bool) GateResult {
+func gateResultFromVerdict(v Verdict) GateResult {
 	result := GateResult{
-		Pass:           r.Integrity.ChainValid && profilePass,
-		ChainValid:     r.Integrity.ChainValid,
-		ProfilePass:    profilePass,
-		AnchorRequired: r.Anchoring.AnchorRequired,
+		Pass:           v.Passed,
+		ChainValid:     v.IntegrityValid,
+		ProfilePass:    v.ProfilePass,
+		AnchorRequired: v.AnchorRequired,
 	}
-	if r.Anchoring.AnchorRequired {
-		anchorPass := r.Anchoring.TSAVerified || r.Anchoring.Status == string(anchorStatusVerified)
+	if v.AnchorRequired {
+		anchorPass := v.AnchorPass
 		result.AnchorPass = &anchorPass
-		result.Pass = result.Pass && anchorPass
 	}
 	return result
 }

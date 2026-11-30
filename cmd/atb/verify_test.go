@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -367,6 +368,78 @@ func TestRunVerify_EarlierInvalidSignatureFailsExit(t *testing.T) {
 	if !report.Signatures[1].Valid {
 		t.Fatalf("later signature should be valid, got %+v", report.Signatures[1])
 	}
+
+	earlierSequence := report.Signatures[0].Sequence
+	laterSequence := report.Signatures[1].Sequence
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"diagnostic json", []string{"--bundle", bundlePath, "--json"}},
+		{"stable json", []string{"--bundle", bundlePath, "--format", "json"}},
+		{"text", []string{"--bundle", bundlePath}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			var errOut bytes.Buffer
+			if code := runVerify(tc.args, &out, &errOut); code != exitIntegrityFailure {
+				t.Fatalf("exit code = %d, want %d (stderr=%q)", code, exitIntegrityFailure, errOut.String())
+			}
+
+			switch tc.name {
+			case "text":
+				text := out.String()
+				if !strings.Contains(text, "Verification: FAIL") {
+					t.Fatalf("terminal text does not fail closed:\n%s", text)
+				}
+				if strings.Contains(text, "Verification: PASS") {
+					t.Fatalf("terminal text claims PASS:\n%s", text)
+				}
+				if !strings.Contains(text, "Signature failure at sequence") {
+					t.Fatalf("terminal text lacks signature failure line:\n%s", text)
+				}
+			case "stable json":
+				var stable verifypkg.VerifierReport
+				if err := json.Unmarshal(out.Bytes(), &stable); err != nil {
+					t.Fatalf("unmarshal stable report: %v", err)
+				}
+				if stable.Pass {
+					t.Fatal("stable report pass=true with an earlier invalid signature")
+				}
+				if stable.GateResult.Pass {
+					t.Fatal("stable gate_result.pass=true with an earlier invalid signature")
+				}
+				wantID := fmt.Sprintf("signature:%d", earlierSequence)
+				found := false
+				for _, failure := range stable.Failures {
+					if failure.Kind == "signature_failure" && strings.Contains(failure.ID, wantID) {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("stable critical_failures = %+v, want signature_failure %q", stable.Failures, wantID)
+				}
+				laterValid := false
+				for _, sig := range stable.Signatures {
+					if sig.Sequence == laterSequence && sig.Valid {
+						laterValid = true
+					}
+				}
+				if !laterValid {
+					t.Fatalf("stable signatures = %+v, want later valid entry retained", stable.Signatures)
+				}
+			default:
+				var diagnostic verifypkg.Report
+				if err := json.Unmarshal(out.Bytes(), &diagnostic); err != nil {
+					t.Fatalf("unmarshal diagnostic report: %v", err)
+				}
+				if diagnostic.ResidualRisk.Level != "Critical" {
+					t.Fatalf("diagnostic residual_risk.level = %q, want Critical", diagnostic.ResidualRisk.Level)
+				}
+			}
+		})
+	}
 }
 
 func TestRunVerify_ExpectedSignerAndHeadMatch(t *testing.T) {
@@ -491,6 +564,85 @@ func assertExpectedEvidenceFailureStableAndText(t *testing.T, bundlePath, expect
 	}
 	if !strings.Contains(textOut.String(), "Expected Evidence") {
 		t.Fatalf("text report lacks expected-evidence section:\n%s", textOut.String())
+	}
+}
+
+func TestRunVerify_ExpectedHeadMismatchRiskParity(t *testing.T) {
+	bundlePath := writeVerifyTestBundle(t, buildCLIPrivilegedToolActionBundle(t))
+	keyPath, publicKey := writeVerifyTestKeypair(t)
+	signVerifyTestBundle(t, bundlePath, keyPath)
+	wrongHead := strings.Repeat("0", 64)
+
+	run := func(args []string) (int, []byte, string) {
+		var out bytes.Buffer
+		var errOut bytes.Buffer
+		code := runVerify(args, &out, &errOut)
+		return code, out.Bytes(), errOut.String()
+	}
+
+	diagCode, diagOut, diagErr := run([]string{
+		"--bundle", bundlePath,
+		"--expected-signer", publicKey,
+		"--expected-head", wrongHead,
+		"--json",
+	})
+	if diagCode != exitIntegrityFailure {
+		t.Fatalf("diagnostic exit = %d, want %d (stderr=%q)", diagCode, exitIntegrityFailure, diagErr)
+	}
+	var diagnostic verifypkg.Report
+	if err := json.Unmarshal(diagOut, &diagnostic); err != nil {
+		t.Fatalf("unmarshal diagnostic report: %v", err)
+	}
+
+	stableCode, stableOut, stableErr := run([]string{
+		"--bundle", bundlePath,
+		"--expected-signer", publicKey,
+		"--expected-head", wrongHead,
+		"--format", "json",
+	})
+	if stableCode != exitIntegrityFailure {
+		t.Fatalf("stable exit = %d, want %d (stderr=%q)", stableCode, exitIntegrityFailure, stableErr)
+	}
+	var stable verifypkg.VerifierReport
+	if err := json.Unmarshal(stableOut, &stable); err != nil {
+		t.Fatalf("unmarshal stable report: %v", err)
+	}
+
+	if diagnostic.ResidualRisk.Level != "Critical" {
+		t.Fatalf("diagnostic residual_risk.level = %q, want Critical", diagnostic.ResidualRisk.Level)
+	}
+	if stable.ResidualRisk.Level != "Critical" {
+		t.Fatalf("stable residual_risk.level = %q, want Critical", stable.ResidualRisk.Level)
+	}
+	if stable.Pass {
+		t.Fatal("stable report pass=true on expected-head mismatch")
+	}
+	if stable.GateResult.Pass {
+		t.Fatal("stable gate_result.pass=true on expected-head mismatch")
+	}
+
+	toSet := func(values []string) map[string]struct{} {
+		set := make(map[string]struct{}, len(values))
+		for _, value := range values {
+			set[value] = struct{}{}
+		}
+		return set
+	}
+	diagnosticDrivers := toSet(diagnostic.ResidualRisk.Drivers)
+	stableDrivers := toSet(stable.ResidualRisk.Drivers)
+	if _, ok := diagnosticDrivers["expected_evidence_mismatch"]; !ok {
+		t.Fatalf("diagnostic drivers = %v, want expected_evidence_mismatch", diagnostic.ResidualRisk.Drivers)
+	}
+	if _, ok := stableDrivers["expected_evidence_mismatch"]; !ok {
+		t.Fatalf("stable drivers = %v, want expected_evidence_mismatch", stable.ResidualRisk.Drivers)
+	}
+	if len(diagnosticDrivers) != len(stableDrivers) {
+		t.Fatalf("driver sets differ: diagnostic=%v stable=%v", diagnostic.ResidualRisk.Drivers, stable.ResidualRisk.Drivers)
+	}
+	for driver := range diagnosticDrivers {
+		if _, ok := stableDrivers[driver]; !ok {
+			t.Fatalf("driver sets differ: diagnostic=%v stable=%v", diagnostic.ResidualRisk.Drivers, stable.ResidualRisk.Drivers)
+		}
 	}
 }
 
@@ -724,6 +876,40 @@ func TestRunVerify_ProfileFail_ExitCode(t *testing.T) {
 	exitCode := runVerify([]string{"--bundle", path}, &stdout, &stderr)
 	if exitCode != exitVerifyFailure {
 		t.Fatalf("unexpected exit code: got %d want %d", exitCode, exitVerifyFailure)
+	}
+}
+
+func TestVerificationExitCode_UsesVerdict(t *testing.T) {
+	base := verifypkg.Report{
+		Integrity:  verifypkg.IntegrityResult{ChainValid: true},
+		Profiles:   []verifypkg.ProfileResult{{Pass: true}},
+		Signatures: []verifypkg.SignatureProvenance{{Sequence: 1, Valid: true}},
+	}
+	cases := []struct {
+		name   string
+		report verifypkg.Report
+		want   int
+	}{
+		{"passing", base, exitSuccess},
+		{"invalid earlier signature", func() verifypkg.Report {
+			r := base
+			r.Signatures = []verifypkg.SignatureProvenance{{Sequence: 1, Valid: false, Error: "mismatch"}, {Sequence: 2, Valid: true}}
+			return r
+		}(), exitIntegrityFailure},
+		{"no profile is chain-only", func() verifypkg.Report { r := base; r.Profiles = nil; return r }(), exitSuccess},
+		{"profile failure", func() verifypkg.Report { r := base; r.Profiles = []verifypkg.ProfileResult{{Pass: false}}; return r }(), exitVerifyFailure},
+		{"required anchor unverified", func() verifypkg.Report {
+			r := base
+			r.Anchoring = verifypkg.AnchoringResult{AnchorRequired: true, Status: "failed"}
+			return r
+		}(), exitVerifyFailure},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := verificationExitCode(tc.report); got != tc.want {
+				t.Fatalf("verificationExitCode() = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }
 
