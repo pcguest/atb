@@ -205,6 +205,7 @@ func evaluateRequiredWhenRules(
 
 		targetType := rule.Type
 		targetRecords := recordsByType[targetType]
+		var targetIndex *requiredWhenTargetIndex
 
 		for _, cond := range rule.RequiredWhen {
 			conditionType := cond.WhenType
@@ -227,16 +228,14 @@ func evaluateRequiredWhenRules(
 			}
 
 			if cond.Before {
-				orderedConditions := append([]bundle.Record(nil), conditionRecords...)
-				sort.SliceStable(orderedConditions, func(i, j int) bool {
-					iTime, _, _ := parseEventTimestamp(orderedConditions[i])
-					jTime, _, _ := parseEventTimestamp(orderedConditions[j])
-					return iTime.Before(jTime)
-				})
+				if targetIndex == nil {
+					targetIndex = newRequiredWhenTargetIndex(targetRecords)
+				}
+				orderedConditions := orderedConditionIndices(conditionRecords)
 				usedTargets := make(map[int]struct{})
 				usedIdentities := make(map[string]struct{})
-				for _, conditionRecord := range orderedConditions {
-					evaluateRequiredWhenBefore(result, targetType, targetRecords, conditionType, conditionRecord, cond, usedTargets, usedIdentities)
+				for _, conditionIndex := range orderedConditions {
+					evaluateRequiredWhenBefore(result, targetType, targetIndex, conditionType, conditionRecords[conditionIndex], cond, usedTargets, usedIdentities)
 				}
 				continue
 			}
@@ -281,10 +280,76 @@ func evaluateRequiredWhenRules(
 	}
 }
 
+// orderedConditionIndices returns the condition record indices ordered by
+// parsed event timestamp, preserving the original order for equal timestamps.
+// Timestamps are parsed once rather than inside the sort comparator.
+func orderedConditionIndices(records []bundle.Record) []int {
+	order := make([]int, len(records))
+	times := make([]time.Time, len(records))
+	for index, record := range records {
+		order[index] = index
+		times[index], _, _ = parseEventTimestamp(record)
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		return times[order[i]].Before(times[order[j]])
+	})
+	return order
+}
+
+// requiredWhenTargetIndex caches the per-target-record data that
+// required_when :before correlation needs: identity, parsed timestamp validity,
+// and (lazily, per match field) correlation keys. It is built once per rule so
+// condition records no longer rescan and reparse every target record.
+type requiredWhenTargetIndex struct {
+	records    []bundle.Record
+	identities []string
+	times      []time.Time
+	valid      []bool
+	byField    map[string]map[string][]int
+}
+
+func newRequiredWhenTargetIndex(records []bundle.Record) *requiredWhenTargetIndex {
+	index := &requiredWhenTargetIndex{
+		records:    records,
+		identities: make([]string, len(records)),
+		times:      make([]time.Time, len(records)),
+		valid:      make([]bool, len(records)),
+		byField:    make(map[string]map[string][]int),
+	}
+	for position, record := range records {
+		index.identities[position] = targetRecordIdentity(record)
+		parsed, present, err := parseEventTimestamp(record)
+		index.times[position] = parsed
+		index.valid[position] = present && err == nil
+	}
+	return index
+}
+
+// fieldIndex returns target record positions keyed by matchField, in ascending
+// record order. Records with an empty correlation key can never match a
+// condition record (whose key is non-empty when this is called), so they are
+// omitted.
+func (index *requiredWhenTargetIndex) fieldIndex(matchField string) map[string][]int {
+	matchField = strings.TrimSpace(matchField)
+	if byKey, ok := index.byField[matchField]; ok {
+		return byKey
+	}
+	byKey := make(map[string][]int)
+	for position, record := range index.records {
+		key := fieldString(record, matchField)
+		if key == "" {
+			continue
+		}
+		byKey[key] = append(byKey[key], position)
+	}
+	index.byField[matchField] = byKey
+	return byKey
+}
+
 func evaluateRequiredWhenBefore(
 	result *EvaluationResult,
 	targetType string,
-	targetRecords []bundle.Record,
+	targets *requiredWhenTargetIndex,
 	conditionType string,
 	conditionRecord bundle.Record,
 	cond requiredWhenRule,
@@ -302,12 +367,7 @@ func evaluateRequiredWhenBefore(
 		return
 	}
 
-	correlated := make([]int, 0, len(targetRecords))
-	for index, rec := range targetRecords {
-		if fieldString(rec, matchField) == key {
-			correlated = append(correlated, index)
-		}
-	}
+	correlated := targets.fieldIndex(matchField)[key]
 	if len(correlated) == 0 {
 		result.CriticalFailures = append(result.CriticalFailures, CriticalFailure{
 			ID:     requiredWhenID(targetType, conditionType),
@@ -337,7 +397,7 @@ func evaluateRequiredWhenBefore(
 	anyUnusedBefore := false
 	chosen := -1
 	for _, index := range correlated {
-		identity := targetRecordIdentity(targetRecords[index])
+		identity := targets.identities[index]
 		_, indexUsed := usedTargets[index]
 		identityUsed := false
 		if identity != "" {
@@ -347,8 +407,7 @@ func evaluateRequiredWhenBefore(
 		if !used {
 			anyUnusedTarget = true
 		}
-		targetTime, present, err := parseEventTimestamp(targetRecords[index])
-		if !present || err != nil {
+		if !targets.valid[index] {
 			continue
 		}
 		anyValidTargetTS = true
@@ -356,7 +415,7 @@ func evaluateRequiredWhenBefore(
 			continue
 		}
 		anyUnusedValidTargetTS = true
-		if targetTime.Before(conditionTime) {
+		if targets.times[index].Before(conditionTime) {
 			anyUnusedBefore = true
 			if chosen == -1 {
 				chosen = index
@@ -366,7 +425,7 @@ func evaluateRequiredWhenBefore(
 
 	if chosen != -1 {
 		usedTargets[chosen] = struct{}{}
-		if identity := targetRecordIdentity(targetRecords[chosen]); identity != "" {
+		if identity := targets.identities[chosen]; identity != "" {
 			usedIdentities[identity] = struct{}{}
 		}
 		return

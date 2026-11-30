@@ -2,7 +2,15 @@
  * ATB Bundle — the primary interface for creating and managing ATB trace bundles.
  */
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  writeFileSync,
+} from "node:fs";
 import {
   createHash,
   createPrivateKey,
@@ -39,6 +47,71 @@ const UNSUPPORTED_VERSION_SENTINEL = MAX_MANIFEST_VERSION + 1;
 export const MAX_LINE_SIZE_BYTES = 16 * 1024 * 1024;
 export const MAX_BUNDLE_SIZE_BYTES = 512 * 1024 * 1024;
 export const MAX_BUNDLE_RECORDS = 1_000_000;
+
+const READ_CHUNK_SIZE_BYTES = 64 * 1024;
+
+/**
+ * One chunk read used by {@link readChunksBounded}.
+ *
+ * Fills `buffer` from `offset` for up to `length` bytes and returns the number
+ * of bytes read, or `0` at end of file. A return value below `length` is a
+ * short read, not end of file.
+ */
+export type ReadChunk = (
+  buffer: Buffer,
+  offset: number,
+  length: number
+) => number;
+
+/**
+ * Read at most `maxBytes + 1` bytes through `read`, in bounded chunks.
+ *
+ * Reading the extra byte lets the caller detect oversized input instead of
+ * allocating memory proportional to an untrusted file's size before rejecting
+ * it. The loop also bounds the read when the underlying file grows
+ * concurrently.
+ *
+ * Only a `0`-byte read ends the loop: a short read (`n < want`) is not EOF, so
+ * the remaining bytes are read instead of silently truncating the input.
+ *
+ * Exported so tests can inject short reads. It is not part of the package's
+ * public API and is not re-exported from `index.ts`.
+ */
+export function readChunksBounded(read: ReadChunk, maxBytes: number): Buffer {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (total <= maxBytes) {
+    const want = Math.max(
+      1,
+      Math.floor(Math.min(READ_CHUNK_SIZE_BYTES, maxBytes + 1 - total))
+    );
+    const buffer = Buffer.allocUnsafe(want);
+    const readBytes = read(buffer, 0, want);
+    if (readBytes === 0) break;
+    // Clamp a reader that reports more than it was asked for so the returned
+    // buffer never grows past the configured bound.
+    const got = Math.min(readBytes, want);
+    chunks.push(got === want ? buffer : buffer.subarray(0, got));
+    total += got;
+  }
+  return Buffer.concat(chunks, total);
+}
+
+/**
+ * Read at most `maxBytes + 1` bytes from `path` through
+ * {@link readChunksBounded}.
+ */
+function readFileBounded(path: string, maxBytes: number): Buffer {
+  const fd = openSync(path, "r");
+  try {
+    return readChunksBounded(
+      (buffer, offset, length) => readSync(fd, buffer, offset, length, null),
+      maxBytes
+    );
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /** Resource bounds applied while loading an untrusted bundle. */
 export interface BundleLoadLimits {
@@ -590,7 +663,7 @@ export class Bundle {
     }
     const bundle = new Bundle({ path: target });
     bundle.records.length = 0;
-    const raw = readFileSync(target);
+    const raw = readFileBounded(target, maxBytes);
     if (raw.byteLength > maxBytes) {
       throw new BundleResourceLimitError(
         `bundle exceeds maximum size of ${maxBytes} bytes`
