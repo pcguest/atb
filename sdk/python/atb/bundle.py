@@ -427,7 +427,11 @@ class Bundle:
         resolved = Path(path) if path else Path(BUNDLE_DIR) / BUNDLE_FILE
         bundle = cls()
         bundle.records.clear()
-        raw = resolved.read_bytes()
+        # Read one byte past the cap so an oversized file is rejected without
+        # allocating memory proportional to an untrusted file size. Reading
+        # max_bytes + 1 also catches files that grow while being read.
+        with open(resolved, "rb") as handle:
+            raw = handle.read(max_bytes + 1)
         if len(raw) > max_bytes:
             raise BundleResourceLimitError(
                 f"bundle exceeds maximum size of {max_bytes} bytes"

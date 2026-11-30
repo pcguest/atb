@@ -2,7 +2,15 @@
  * ATB Bundle — the primary interface for creating and managing ATB trace bundles.
  */
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  writeFileSync,
+} from "node:fs";
 import {
   createHash,
   createPrivateKey,
@@ -39,6 +47,38 @@ const UNSUPPORTED_VERSION_SENTINEL = MAX_MANIFEST_VERSION + 1;
 export const MAX_LINE_SIZE_BYTES = 16 * 1024 * 1024;
 export const MAX_BUNDLE_SIZE_BYTES = 512 * 1024 * 1024;
 export const MAX_BUNDLE_RECORDS = 1_000_000;
+
+const READ_CHUNK_SIZE_BYTES = 64 * 1024;
+
+/**
+ * Read at most `maxBytes + 1` bytes from `path` in bounded chunks.
+ *
+ * Reading the extra byte lets the caller detect oversized input instead of
+ * allocating memory proportional to an untrusted file's size before rejecting
+ * it. The chunk loop also bounds the read when a file grows concurrently.
+ */
+function readFileBounded(path: string, maxBytes: number): Buffer {
+  const fd = openSync(path, "r");
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (total <= maxBytes) {
+      const want = Math.max(
+        1,
+        Math.floor(Math.min(READ_CHUNK_SIZE_BYTES, maxBytes + 1 - total))
+      );
+      const buffer = Buffer.allocUnsafe(want);
+      const read = readSync(fd, buffer, 0, want, null);
+      if (read === 0) break;
+      chunks.push(read === want ? buffer : buffer.subarray(0, read));
+      total += read;
+      if (read < want) break;
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /** Resource bounds applied while loading an untrusted bundle. */
 export interface BundleLoadLimits {
@@ -590,7 +630,7 @@ export class Bundle {
     }
     const bundle = new Bundle({ path: target });
     bundle.records.length = 0;
-    const raw = readFileSync(target);
+    const raw = readFileBounded(target, maxBytes);
     if (raw.byteLength > maxBytes) {
       throw new BundleResourceLimitError(
         `bundle exceeds maximum size of ${maxBytes} bytes`
