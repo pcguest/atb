@@ -37,9 +37,21 @@ type VerifierReport struct {
 	Notes                []string                       `json:"informational_notes"`
 	Exclusions           []string                       `json:"exclusions,omitempty"`
 	Signatures           []SignatureProvenance          `json:"signatures,omitempty"`
+	LatestSignatureValid bool                           `json:"latest_signature_valid"`
+	AllSignaturesValid   bool                           `json:"all_signatures_valid"`
+	SnapshotChecked      bool                           `json:"snapshot_checked,omitempty"`
+	SnapshotFailures     []SnapshotFailure              `json:"snapshot_failures,omitempty"`
 	ProvabilityGaps      []ProvabilityGap               `json:"provability_gaps,omitempty"`
 	ReviewerIdentities   []identityevidence.Evidence    `json:"reviewer_identities,omitempty"`
 	ResidualRisk         ResidualRiskReport             `json:"residual_risk"`
+	Error                *ReportError                   `json:"error,omitempty"`
+}
+
+// ReportError is the stable machine-readable error emitted when a bundle
+// cannot be loaded or validated in JSON mode.
+type ReportError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 type ReportFailure struct {
@@ -81,6 +93,11 @@ func ReportFromVerify(r Report) VerifierReport {
 		},
 	}
 
+	report.SnapshotChecked = r.SnapshotChecked
+	if len(r.SnapshotFailures) > 0 {
+		report.SnapshotFailures = append([]SnapshotFailure(nil), r.SnapshotFailures...)
+	}
+
 	if len(r.Exclusions) > 0 {
 		report.Exclusions = append([]string(nil), r.Exclusions...)
 	}
@@ -88,6 +105,7 @@ func ReportFromVerify(r Report) VerifierReport {
 	if len(r.Signatures) > 0 {
 		report.Signatures = append([]SignatureProvenance(nil), r.Signatures...)
 	}
+	report.LatestSignatureValid, report.AllSignaturesValid = signatureAggregate(r)
 
 	if !v.IntegrityValid {
 		detail := strings.TrimSpace(r.Integrity.Error)
@@ -105,6 +123,14 @@ func ReportFromVerify(r Report) VerifierReport {
 		report.Failures = append(report.Failures, ReportFailure{
 			ID:     fmt.Sprintf("signature:%d", failure.Sequence),
 			Kind:   "signature_failure",
+			Detail: failure.Detail,
+		})
+	}
+
+	for _, failure := range v.SnapshotFailures {
+		report.Failures = append(report.Failures, ReportFailure{
+			ID:     fmt.Sprintf("snapshot:%d", failure.Sequence),
+			Kind:   "snapshot_failure",
 			Detail: failure.Detail,
 		})
 	}
@@ -177,6 +203,22 @@ func ReportFromVerifyWithBundle(r Report, b *bundle.Bundle) VerifierReport {
 	report := ReportFromVerify(r)
 	report.ReviewerIdentities = identityevidence.Extract(b)
 	return report
+}
+
+func signatureAggregate(r Report) (latestValid bool, allValid bool) {
+	if len(r.Signatures) > 0 {
+		allValid = true
+		for _, sig := range r.Signatures {
+			if !sig.Valid {
+				allValid = false
+			}
+		}
+		return r.Signatures[len(r.Signatures)-1].Valid, allValid
+	}
+	if r.BundleSignature != nil && r.BundleSignature.Present {
+		return r.BundleSignature.Verified, r.BundleSignature.Verified
+	}
+	return false, false
 }
 
 func gateResultFromVerdict(v Verdict) GateResult {

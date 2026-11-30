@@ -167,6 +167,8 @@ type Report struct {
 	// was asked to enforce, not a property ATB can establish by itself.
 	ExpectedEvidenceFailure string                `json:"expected_evidence_failure,omitempty"`
 	Signatures              []SignatureProvenance `json:"signatures,omitempty"`
+	SnapshotChecked         bool                  `json:"snapshot_checked,omitempty"`
+	SnapshotFailures        []SnapshotFailure     `json:"snapshot_failures,omitempty"`
 	Profiles                []ProfileResult       `json:"profiles"`
 	CAS                     *CASResult            `json:"cas,omitempty"` // nil if integrity fails or no profile matched
 	InformationalNotes      []string              `json:"informational_notes,omitempty"`
@@ -592,6 +594,13 @@ func deriveResidualRisk(cas CASResult, profile ProfileResult) ResidualRisk {
 		}
 	}
 	sort.Strings(drivers)
+	if level != "Low" && len(drivers) == 0 {
+		if !profile.Pass {
+			drivers = append(drivers, "profile_failure")
+		} else {
+			drivers = append(drivers, "low_cas_coverage")
+		}
+	}
 
 	recommended := []string{}
 	for _, driver := range drivers {
@@ -624,8 +633,19 @@ func deriveResidualRiskWithoutCAS(profile ProfileResult) ResidualRisk {
 	recommended = appendUniqueStrings(nil, recommended...)
 	sort.Strings(recommended)
 
+	drivers := []string{}
+	if level != "Low" {
+		switch {
+		case !profile.Pass:
+			drivers = append(drivers, "profile_failure")
+		case len(profile.RequiredWarnings) > 0:
+			drivers = append(drivers, "required_warnings")
+		}
+	}
+
 	return ResidualRisk{
 		Level:                   level,
+		Drivers:                 drivers,
 		RecommendedNextEvidence: recommended,
 	}
 }

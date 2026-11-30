@@ -571,6 +571,17 @@ func buildExport(now time.Time, cfg exportConfig) (exportBuildResult, error) {
 	}
 }
 
+// buildExportTrustReport derives the embedded trust report from the same
+// verification verdict used by atb verify. Failed signatures or profiles can
+// therefore never be exported with a positive trust status.
+func buildExportTrustReport(repoRoot, bundlePath string) trust.Report {
+	var report verifypkg.Report
+	if b, err := bundle.Load(bundlePath); err == nil {
+		report = verifypkg.Verify(b, bundlePath, "")
+	}
+	return trust.BuildVerdictReport(repoRoot, bundlePath, report)
+}
+
 func buildComplianceExport(now time.Time, cfg exportConfig) (exportBuildResult, error) {
 	result := exportBuildResult{OutputPath: cfg.Output}
 	manifest := exportManifest{
@@ -666,7 +677,7 @@ func buildComplianceExport(now time.Time, cfg exportConfig) (exportBuildResult, 
 	files = append(files, exportFileEntry{ZipPath: verifyReportZip, Data: verifyReportData})
 	manifest.IncludedFiles = append(manifest.IncludedFiles, verifyReportZip)
 
-	trustReport := trust.BuildReport(cwd, bundle.DefaultPath(), "")
+	trustReport := buildExportTrustReport(cwd, bundle.DefaultPath())
 	trustData, err := json.MarshalIndent(trustReport, "", "  ")
 	if err != nil {
 		return result, fmt.Errorf("marshal trust report: %w", err)

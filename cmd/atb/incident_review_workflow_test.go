@@ -75,7 +75,7 @@ func TestIncidentReviewWorkflow(t *testing.T) {
 		t.Fatalf("unexpected incident verify result: %+v", verifyResult)
 	}
 
-	trustReport := runCLIJSONExpectExitCode[verifypkg.TrustReport](t, exitUserError, binaryPath, workDir, "trust-report", "--format", "json")
+	trustReport := runCLIJSONExpectExitCode[verifypkg.TrustReport](t, exitSuccess, binaryPath, workDir, "trust-report", "--format", "json")
 	if trustReport.Pass {
 		t.Fatalf("expected incident trust report to fail without a matched profile, got %+v", trustReport)
 	}
@@ -137,7 +137,7 @@ func TestIncidentReviewWorkflow(t *testing.T) {
 	if err := json.Unmarshal(readZipFile(t, zr.File, "evidence/reports/trust-report.json"), &exportedTrustReport); err != nil {
 		t.Fatalf("decode incident exported trust report: %v", err)
 	}
-	if exportedTrustReport.Gate.Status != trust.StatusPass {
+	if exportedTrustReport.Gate.Status != trust.StatusNotEvaluated {
 		t.Fatalf("unexpected incident exported trust gate: %+v", exportedTrustReport.Gate)
 	}
 }

@@ -208,7 +208,7 @@ func TestTrustReportRenderTextWithCAS(t *testing.T) {
 	got := out.String()
 
 	for _, want := range []string{
-		"CAS:",
+		"Coverage assessment (diagnostic):",
 		"  Profile:   atb.profile.privileged_tool_action",
 		"  Class:     privileged_tool_action",
 		"  Grade:     High  (0.87)",
@@ -344,7 +344,7 @@ func TestRunTrustReportJSON_RAGUsesTrustReportSections(t *testing.T) {
 	}
 }
 
-func TestRunTrustReportJSON_NoProfileReturnsExitOne(t *testing.T) {
+func TestRunTrustReportJSON_NoProfileIsNotEvaluated(t *testing.T) {
 	bundlePath := filepath.Join(t.TempDir(), "bundle.atb")
 	b := newTestBundle(t)
 	appendTestBundleEventWithOptions(t, b, "agent.run", map[string]any{
@@ -358,8 +358,8 @@ func TestRunTrustReportJSON_NoProfileReturnsExitOne(t *testing.T) {
 	var stderr bytes.Buffer
 
 	exitCode := runTrustReport([]string{bundlePath, "--format", "json"}, &stdout, &stderr)
-	if exitCode != exitUserError {
-		t.Fatalf("runTrustReport() exit code = %d, want %d, stderr=%s", exitCode, exitUserError, stderr.String())
+	if exitCode != exitSuccess {
+		t.Fatalf("runTrustReport() exit code = %d, want %d, stderr=%s", exitCode, exitSuccess, stderr.String())
 	}
 
 	var report verifypkg.TrustReport

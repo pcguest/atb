@@ -377,7 +377,7 @@ func trustReportSnapshotCases() []snapshotProfileCase {
 		snapshotProfileCase{
 			name:                    "empty_bundle",
 			minRecordCount:          1,
-			wantTrustReportExitCode: exitUserError,
+			wantTrustReportExitCode: exitSuccess,
 			wantVerifyExitCode:      exitSuccess,
 			assertTrustReport: func(t *testing.T, report verifypkg.TrustReport) {
 				t.Helper()
@@ -409,7 +409,7 @@ func trustReportSnapshotCases() []snapshotProfileCase {
 			name:                    "rag_answer_missing_model_invoked",
 			profileID:               "atb.profile.rag_answer",
 			minRecordCount:          2,
-			wantTrustReportExitCode: exitUserError,
+			wantTrustReportExitCode: exitVerifyFailure,
 			wantVerifyExitCode:      exitVerifyFailure,
 			trustReportArgs:         []string{"--profile", "atb.profile.rag_answer"},
 			verifyArgs:              []string{"--profile", "atb.profile.rag_answer"},
@@ -454,7 +454,7 @@ func trustReportSnapshotCases() []snapshotProfileCase {
 			name:                    "background_automation_missing_completed",
 			profileID:               "atb.profile.background_automation",
 			minRecordCount:          3,
-			wantTrustReportExitCode: exitUserError,
+			wantTrustReportExitCode: exitVerifyFailure,
 			wantVerifyExitCode:      exitVerifyFailure,
 			trustReportArgs:         []string{"--profile", "atb.profile.background_automation"},
 			verifyArgs:              []string{"--profile", "atb.profile.background_automation"},
@@ -506,7 +506,7 @@ func trustReportSnapshotCases() []snapshotProfileCase {
 			profileID:               "atb.profile.privileged_tool_action",
 			minRecordCount:          6,
 			expectCAS:               true,
-			wantTrustReportExitCode: exitUserError,
+			wantTrustReportExitCode: exitVerifyFailure,
 			wantVerifyExitCode:      exitSuccess,
 			trustReportArgs:         []string{"--profile", "atb.profile.privileged_tool_action"},
 			verifyArgs:              []string{"--profile", "atb.profile.privileged_tool_action"},

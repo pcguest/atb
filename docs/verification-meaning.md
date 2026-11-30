@@ -251,13 +251,14 @@ the recorded agent was safe, that any test ran, or that a coverage percentage
 was measured. The bundle's chain result in the same report is
 `Cryptographic Integrity`. The markdown `Verdict`, and the text `Status`,
 aggregate every category in the report, including these file checks, the
-canonicalization-spec check, the documentation checks, and the chain. A
-missing advisory file makes that aggregate `WARN` when no category has already
-failed. A failed category takes precedence. On an intact bundle with
-no profile the aggregate can still read `PASS` even though stable
-`atb verify --format json` keeps `pass: false`. That aggregate is not a
-profile assessment. `atb trust-report --format json` is a different document
-and does not use these headings.
+canonicalization-spec check, the documentation checks, the chain, signature
+verification and any evaluated profile. A missing advisory file makes that
+aggregate `WARN` when no category has already failed. A failed category takes
+precedence. When no profile was evaluated the aggregate is `NOT EVALUATED`,
+never `PASS`; stable `atb verify --format json` likewise keeps `pass: false`
+for that case. The aggregate is not a profile assessment.
+`atb trust-report --format json` is a different document and does not use
+these headings.
 
 ## Quick Reference
 
@@ -266,8 +267,11 @@ The terminal report keeps these results separate:
 - `Integrity: PASS` means the presented hash chain is internally consistent.
 - `Signature present: no` means no bundle-signature event was found.
   `Signature present: yes` reports a signature record; only
-  `Signature verified: yes` affirms successful cryptographic verification.
-  An invalid signature still fails verification and returns exit code 2.
+  `Latest signature verified: yes` affirms successful cryptographic
+  verification of the latest signature, and `All signatures verified: yes`
+  affirms every recorded signature. A mixed bundle prints
+  `All signatures verified: no (1 failure)` and lists each failed sequence.
+  Any invalid signature still fails verification and returns exit code 2.
 - Profile obligation lines describe recorded events and required fields. A
   recorded `atb.bundle.signature` event alone does not establish a valid
   cryptographic signature; consult the Bundle Signature section.

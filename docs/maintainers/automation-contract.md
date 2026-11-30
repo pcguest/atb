@@ -107,6 +107,14 @@ Example valid event:
 
 Markdown and text trust reports are a different document from this JSON object. Markdown headings `Operational Safety (PASS)` and `Test Coverage (PASS)`, and the text keys `operational_safety` and `test_coverage`, mean named ATB source files were found in the working directory or embedded in the CLI. They are not a safety conclusion about the recorded workflow and not a test run. See [Trust-report file headings](../verification-meaning.md#trust-report-file-headings).
 
+`atb trust-report` now uses the same authoritative verification verdict as
+`atb verify`. Text and Markdown add blocking checks for signature,
+expected-evidence, snapshot and profile failures and can no longer print
+`PASS` when that verdict fails. Exit codes match `atb verify`: `2` for an
+integrity, signature, commitment or requested-snapshot failure, `3` for a
+profile-only failure, and `0` when the chain is intact and no profile was
+evaluated. The JSON `pass` field is the same verdict.
+
 Chain object:
 
 - `valid`: whether hash-chain verification succeeded

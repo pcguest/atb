@@ -79,7 +79,7 @@ func TestCustomerHandoffWorkflow(t *testing.T) {
 		t.Fatalf("unexpected sender verify result: %+v", senderVerify)
 	}
 
-	senderTrust := runCLIJSONExpectExitCode[verifypkg.TrustReport](t, exitUserError, binaryPath, senderDir, "trust-report", "--format", "json")
+	senderTrust := runCLIJSONExpectExitCode[verifypkg.TrustReport](t, exitSuccess, binaryPath, senderDir, "trust-report", "--format", "json")
 	if senderTrust.Pass {
 		t.Fatalf("unexpected sender trust report: %+v", senderTrust)
 	}
@@ -142,7 +142,7 @@ func TestCustomerHandoffWorkflow(t *testing.T) {
 	if err := json.Unmarshal(readZipFile(t, zr.File, "evidence/reports/trust-report.json"), &exportedTrustReport); err != nil {
 		t.Fatalf("decode handoff trust report: %v", err)
 	}
-	if exportedTrustReport.Status != trust.StatusPass || exportedTrustReport.Gate.Status != trust.StatusPass {
+	if exportedTrustReport.Status != trust.StatusNotEvaluated || exportedTrustReport.Gate.Status != trust.StatusNotEvaluated {
 		t.Fatalf("unexpected exported handoff trust report: %+v", exportedTrustReport)
 	}
 
@@ -181,7 +181,7 @@ func TestCustomerHandoffWorkflow(t *testing.T) {
 
 	recipientTrust := runCLIJSONExpectExitCode[verifypkg.TrustReport](
 		t,
-		exitUserError,
+		exitSuccess,
 		binaryPath,
 		recipientDir,
 		"trust-report",

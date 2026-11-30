@@ -18,6 +18,7 @@ import (
 )
 
 var errTrustReportHelp = errors.New("trust-report help requested")
+var errTrustReportProfile = errors.New("trust-report profile resolution")
 
 const trustReportRAGAnswerProfileID = "atb.profile.rag_answer"
 
@@ -62,21 +63,17 @@ func runTrustReport(args []string, stdout, stderr io.Writer) int {
 		return exitSystemError
 	}
 
-	_, resolvedProfileID, err := resolveTrustReportProfile(cfg.BundlePath, cfg.ProfileID)
+	verifyReport, resolvedProfileID, err := verifyTrustReportBundle(cfg.BundlePath, cfg.ProfileID)
 	if err != nil {
 		fmt.Fprintf(stderr, "atb trust-report: %v\n", err)
-		printTrustReportUsage()
-		return exitUserError
+		if errors.Is(err, verifypkg.ErrProfileUnknown) || errors.Is(err, errTrustReportProfile) {
+			printTrustReportUsage()
+			return exitUserError
+		}
+		return classifyBundleLoadError(err)
 	}
 
-	buildProfileID := cfg.ProfileID
-	if buildProfileID == "" && resolvedProfileID == trustReportRAGAnswerProfileID {
-		buildProfileID = resolvedProfileID
-	} else if buildProfileID != "" && isVerifyProfilePath(buildProfileID) {
-		buildProfileID = resolvedProfileID
-	}
-
-	report := trust.BuildReport(cwd, cfg.BundlePath, buildProfileID)
+	report := trust.BuildVerdictReport(cwd, cfg.BundlePath, verifyReport)
 	ragDetails, hasRAGDetails := loadRAGAnswerReportDetails(cfg.BundlePath, resolvedProfileID)
 	switch cfg.Format {
 	case "text":
@@ -87,30 +84,24 @@ func runTrustReport(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "atb trust-report: unsupported format %q\n", cfg.Format)
 		return exitUserError
 	}
-	return exitSuccess
+	return verificationVerdictExitCode(verifyReport.Verdict())
 }
 
 func runTrustReportJSON(cfg trustReportConfig, stdout, stderr io.Writer) int {
-	var profile verifypkg.Profile
-	if strings.TrimSpace(cfg.ProfileID) != "" {
-		var err error
-		profile, _, err = resolveTrustReportProfile(cfg.BundlePath, cfg.ProfileID)
-		if err != nil {
+	report, _, err := verifyTrustReportBundle(cfg.BundlePath, cfg.ProfileID)
+	if err != nil {
+		if errors.Is(err, verifypkg.ErrProfileUnknown) || errors.Is(err, errTrustReportProfile) {
 			fmt.Fprintf(stderr, "atb trust-report: %v\n", err)
 			printTrustReportUsage()
 			return exitUserError
 		}
+		fmt.Fprintf(stderr, "atb trust-report: %v\n", err)
+		return classifyBundleLoadError(err)
 	}
-
 	b, err := bundle.Load(cfg.BundlePath)
 	if err != nil {
 		fmt.Fprintf(stderr, "atb trust-report: %v\n", err)
 		return classifyBundleLoadError(err)
-	}
-
-	report := verifypkg.Verify(b, cfg.BundlePath, "")
-	if profile != nil {
-		report = verifypkg.VerifyWithProfile(b, cfg.BundlePath, profile)
 	}
 
 	trustReport := verifypkg.TrustReportFromVerify(report, b)
@@ -123,10 +114,34 @@ func runTrustReportJSON(cfg trustReportConfig, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "atb trust-report: write json: %v\n", err)
 		return exitSystemError
 	}
-	if trustReport.Pass {
-		return exitSuccess
+	return verificationVerdictExitCode(report.Verdict())
+}
+
+// verifyTrustReportBundle computes the one verification report that drives
+// trust-report status, checks and exit code for every output format.
+func verifyTrustReportBundle(bundlePath, profileSpec string) (verifypkg.Report, string, error) {
+	b, err := bundle.Load(bundlePath)
+	if err != nil {
+		return verifypkg.Report{}, "", err
 	}
-	return exitUserError
+
+	if strings.TrimSpace(profileSpec) == "" {
+		report := verifypkg.Verify(b, bundlePath, "")
+		profileID := ""
+		if len(report.Profiles) > 0 {
+			profileID = report.Profiles[0].ProfileID
+		}
+		return report, profileID, nil
+	}
+
+	profile, resolvedProfileID, err := resolveTrustReportProfile(bundlePath, profileSpec)
+	if err != nil {
+		return verifypkg.Report{}, "", fmt.Errorf("%w: %w", errTrustReportProfile, err)
+	}
+	if profile == nil {
+		return verifypkg.Verify(b, bundlePath, ""), "", nil
+	}
+	return verifypkg.VerifyWithProfile(b, bundlePath, profile), resolvedProfileID, nil
 }
 
 func parseTrustReportArgs(args []string) (trustReportConfig, error) {
@@ -179,8 +194,8 @@ func printTrustReportUsage() {
 func renderTrustReportMarkdown(w io.Writer, report trust.Report, includeRAGDetails bool, ragDetails ragAnswerReportDetails) {
 	fmt.Fprintln(w, "# ATB Trust Report")
 	fmt.Fprintln(w)
-	fmt.Fprintf(w, "- Verdict: **%s**\n", strings.ToUpper(report.Status))
-	fmt.Fprintf(w, "- CI Gate: **%s**\n", strings.ToUpper(report.Gate.Status))
+	fmt.Fprintf(w, "- Verdict: **%s**\n", formatTrustReportStatus(report.Status))
+	fmt.Fprintf(w, "- CI Gate: **%s**\n", formatTrustReportStatus(report.Gate.Status))
 	fmt.Fprintf(w, "- Blocking failures: %d\n", report.Gate.BlockingFailures)
 	fmt.Fprintf(w, "- Generated: %s\n", report.GeneratedAt)
 	fmt.Fprintf(w, "- Bundle: `%s`\n", report.BundlePath)
@@ -194,7 +209,7 @@ func renderTrustReportMarkdown(w io.Writer, report trust.Report, includeRAGDetai
 	}
 	fmt.Fprintln(w)
 	if report.CAS != nil {
-		fmt.Fprintln(w, "## Completeness Assurance")
+		fmt.Fprintln(w, "## Coverage Assessment (diagnostic)")
 		fmt.Fprintln(w)
 		fmt.Fprintf(w, "- Profile: `%s`\n", report.CAS.ProfileID)
 		fmt.Fprintf(w, "- Workflow class: `%s`\n", report.CAS.WorkflowClass)
@@ -300,14 +315,14 @@ func resolveTrustReportProfile(bundlePath string, profileSpec string) (verifypkg
 			return nil, "", err
 		}
 		if profile == nil {
-			return nil, "", fmt.Errorf("unknown profile: %s", profileSpec)
+			return nil, "", fmt.Errorf("unknown profile %q: %w", profileSpec, verifypkg.ErrProfileUnknown)
 		}
 		return profile, profile.ID(), nil
 	}
 
 	profile := verifypkg.ProfileByID(profileSpec)
 	if profile == nil {
-		return nil, "", fmt.Errorf("unknown profile: %s", profileSpec)
+		return nil, "", fmt.Errorf("unknown profile %q: %w", profileSpec, verifypkg.ErrProfileUnknown)
 	}
 	return profile, profile.ID(), nil
 }
@@ -405,7 +420,7 @@ func renderTrustReportText(w io.Writer, report trust.Report) {
 
 	fmt.Fprintf(w, "Bundle:   %s\n", report.BundlePath)
 	fmt.Fprintf(w, "Status:   %s\n", renderTrustReportStatus(renderer, report.Status))
-	fmt.Fprintf(w, "Gate:     %s\n", strings.ToUpper(report.Gate.Status))
+	fmt.Fprintf(w, "Gate:     %s\n", renderTrustReportStatus(renderer, report.Gate.Status))
 	fmt.Fprintf(w, "Summary:  total=%d pass=%d warn=%d fail=%d\n", report.Summary.Total, report.Summary.Pass, report.Summary.Warn, report.Summary.Fail)
 	fmt.Fprintln(w)
 
@@ -423,7 +438,7 @@ func renderTrustReportText(w io.Writer, report trust.Report) {
 
 	if report.CAS != nil {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, "CAS:")
+		fmt.Fprintln(w, "Coverage assessment (diagnostic):")
 		fmt.Fprintf(w, "  Profile:   %s\n", report.CAS.ProfileID)
 		fmt.Fprintf(w, "  Class:     %s\n", report.CAS.WorkflowClass)
 		fmt.Fprintf(w, "  Grade:     %s  (%.2f)\n", report.CAS.Grade, report.CAS.Overall)
@@ -494,6 +509,23 @@ func renderTrustReportStatus(renderer verifyTextRenderer, status string) string 
 		return renderer.colourise("FAIL", ansiRed)
 	case trust.StatusWarn:
 		return renderer.colourise("WARN", ansiYellow)
+	case trust.StatusNotEvaluated:
+		return renderer.colourise("NOT EVALUATED", ansiYellow)
+	default:
+		return strings.ToUpper(strings.TrimSpace(status))
+	}
+}
+
+func formatTrustReportStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case trust.StatusPass:
+		return "PASS"
+	case trust.StatusFail:
+		return "FAIL"
+	case trust.StatusWarn:
+		return "WARN"
+	case trust.StatusNotEvaluated:
+		return "NOT EVALUATED"
 	default:
 		return strings.ToUpper(strings.TrimSpace(status))
 	}

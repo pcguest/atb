@@ -677,8 +677,9 @@ func TestRunVerify_ExpectedEvidenceUnsupportedCombinations(t *testing.T) {
 		{"schema with expected head", []string{"--schema", "--expected-head", head}},
 		{"schema-out with expected signer", []string{"--schema-out", schemaOut, "--expected-signer", publicKey}},
 		{"schema-out with expected head", []string{"--schema-out", schemaOut, "--expected-head", head}},
-		{"remote with expected signer", []string{"--remote", "s3://bucket/bundle.atb", "--expected-signer", publicKey}},
-		{"remote with expected head", []string{"--remote", "s3://bucket/bundle.atb", "--expected-head", head}},
+		{"remote with anchor", []string{"--remote", "s3://bucket/bundle.atb", "--with-anchor"}},
+		{"remote with roots", []string{"--remote", "s3://bucket/bundle.atb", "--roots", filepath.Join(t.TempDir(), "roots.pem")}},
+		{"remote with corroboration policy", []string{"--remote", "s3://bucket/bundle.atb", "--corroboration-policy", filepath.Join(t.TempDir(), "policy.json")}},
 	}
 
 	for _, tc := range tests {
@@ -689,7 +690,7 @@ func TestRunVerify_ExpectedEvidenceUnsupportedCombinations(t *testing.T) {
 			if exitCode != exitUserError {
 				t.Fatalf("exit code = %d, want %d (stderr=%q)", exitCode, exitUserError, stderr.String())
 			}
-			if !strings.Contains(stderr.String(), "cannot be used with") {
+			if !strings.Contains(stderr.String(), "cannot be used with") && !strings.Contains(stderr.String(), "not supported with --remote") {
 				t.Fatalf("stderr = %q, want unsupported-combination error", stderr.String())
 			}
 		})

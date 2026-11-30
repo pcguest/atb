@@ -27,6 +27,9 @@ type Verdict struct {
 	AnchorPass              bool
 	ExpectedEvidenceMatched bool
 	ExpectedEvidenceFailure string
+	SnapshotChecked         bool
+	SnapshotFailures        []SnapshotFailure
+	SnapshotPass            bool
 }
 
 // Verdict derives the authoritative decision for the report.
@@ -36,7 +39,10 @@ func (r Report) Verdict() Verdict {
 		SignaturesValid: true,
 		Evaluated:       len(r.Profiles) > 0,
 		AnchorRequired:  r.Anchoring.AnchorRequired,
+		SnapshotChecked: r.SnapshotChecked,
+		SnapshotPass:    !r.SnapshotChecked || len(r.SnapshotFailures) == 0,
 	}
+	v.SnapshotFailures = append([]SnapshotFailure(nil), r.SnapshotFailures...)
 
 	for _, sig := range r.Signatures {
 		if sig.Valid {
@@ -80,6 +86,7 @@ func (r Report) Verdict() Verdict {
 		v.SignaturesValid &&
 		v.ProfilePass &&
 		v.ExpectedEvidenceMatched &&
+		v.SnapshotPass &&
 		(!v.AnchorRequired || v.AnchorPass)
 
 	return v
@@ -105,5 +112,9 @@ func applyVerdictRisk(r *Report, v Verdict) {
 	if !v.ExpectedEvidenceMatched {
 		r.ResidualRisk.Level = "Critical"
 		r.ResidualRisk.Drivers = appendUniqueStrings(r.ResidualRisk.Drivers, "expected_evidence_mismatch")
+	}
+	if !v.SnapshotPass {
+		r.ResidualRisk.Level = "Critical"
+		r.ResidualRisk.Drivers = appendUniqueStrings(r.ResidualRisk.Drivers, "snapshot_mismatch")
 	}
 }

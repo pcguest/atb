@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://atb.dev/schemas/verify.report.v1.schema.3.json",
+  "$id": "https://atb.dev/schemas/verify.report.v1.schema.4.json",
   "title": "ATB VerifierReport",
   "description": "Stable automation contract for atb verify --format json (verify.report.v1).",
   "type": "object",
@@ -112,6 +112,30 @@
       "items": { "type": "string" }
     },
     "signatures": { "type": "array" },
+    "latest_signature_valid": { "type": "boolean" },
+    "all_signatures_valid": { "type": "boolean" },
+    "snapshot_checked": { "type": "boolean" },
+    "snapshot_failures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["sequence", "detail"],
+        "properties": {
+          "sequence": { "type": "integer", "minimum": 0 },
+          "detail": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
     "provability_gaps": { "type": "array" },
     "reviewer_identities": {
       "type": "array",

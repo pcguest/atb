@@ -25,6 +25,7 @@ var (
 type evaluateOpts struct {
 	corroboration          *CorroborationPolicy
 	strictSourceSignatures bool
+	snapshotCheck          bool
 }
 
 // EvaluateOption configures optional behaviour for EvaluateBundle.
@@ -34,6 +35,12 @@ type EvaluateOption func(*evaluateOpts)
 // critical failures during profile evaluation.
 func WithStrictSourceSignatures(strict bool) EvaluateOption {
 	return func(c *evaluateOpts) { c.strictSourceSignatures = strict }
+}
+
+// WithSnapshotCheck requires every atb.snapshot bundle_hash to match the
+// recorded bundle prefix. A mismatch is a blocking integrity failure.
+func WithSnapshotCheck(check bool) EvaluateOption {
+	return func(c *evaluateOpts) { c.snapshotCheck = check }
 }
 
 // WithCorroborationPolicy applies a CorroborationPolicy when computing the
@@ -52,6 +59,7 @@ type EvaluateConfig struct {
 	AnchorRequired         bool
 	RequireValidChain      bool
 	StrictSourceSignatures bool
+	SnapshotCheck          bool
 }
 
 // EvaluateBundle loads the requested bundle source and evaluates it with the
@@ -120,12 +128,27 @@ func EvaluateBundle(cfg EvaluateConfig, opts ...EvaluateOption) (*Report, error)
 		report.CAS.Grade = gradeFromScore(effective)
 	}
 
+	if cfg.SnapshotCheck || eopts.snapshotCheck {
+		applySnapshotCheck(&report, b.Records)
+	}
+
 	// Fold the authoritative verdict into the residual-risk summary so the
-	// diagnostic report already reflects signature and expected-evidence
-	// failures before any presentation projection.
+	// diagnostic report already reflects signature, expected-evidence and
+	// snapshot failures before any presentation projection.
 	ApplyVerdict(&report)
 
 	return &report, nil
+}
+
+func applySnapshotCheck(report *Report, records []bundle.Record) {
+	if report == nil {
+		return
+	}
+	report.SnapshotChecked = true
+	report.SnapshotFailures = VerifySnapshotHashesStructured(records)
+	for _, failure := range report.SnapshotFailures {
+		report.InformationalNotes = appendUniqueStrings(report.InformationalNotes, failure.String())
+	}
 }
 
 func applyRequiredAnchorRisk(report *Report) {

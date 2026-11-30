@@ -139,38 +139,29 @@ func runVerifyWithConfigContext(ctx context.Context, cfg verifyCLIConfig, dryRun
 	b, err := bundle.Load(ctx, cfg.BundlePath)
 	if err != nil {
 		exitCode := classifyVerifyBundleLoadError(err)
-		if isLegacyJSONMode(cfg) {
-			_ = writeLegacyVerifyJSON(stdout, newVerifyResult(cfg.BundlePath, nil, "error"), err)
+		if verifyWantsMachineJSON(cfg) {
+			if writeErr := writeVerifyErrorJSON(stdout, cfg.BundlePath, verifyLoadErrorCode(err), err); writeErr != nil {
+				fmt.Fprintf(stderr, "atb verify: encode json output: %v\n", writeErr)
+				return exitSystemError
+			}
 		}
 		fmt.Fprintf(stderr, "atb verify: %v\n", err)
 		return exitCode
 	}
 	if err := validateVerifyBundle(b); err != nil {
-		if isLegacyJSONMode(cfg) {
-			_ = writeLegacyVerifyJSON(stdout, newVerifyResult(cfg.BundlePath, b, "error"), err)
+		if verifyWantsMachineJSON(cfg) {
+			if writeErr := writeVerifyErrorJSON(stdout, cfg.BundlePath, "bundle_validation_error", err); writeErr != nil {
+				fmt.Fprintf(stderr, "atb verify: encode json output: %v\n", writeErr)
+				return exitSystemError
+			}
 		}
 		fmt.Fprintf(stderr, "atb verify: %v\n", err)
 		return exitUserError
 	}
 
 	// An expected final head is a commitment check, so a mismatch is an
-	// integrity failure. Record it and keep going long enough to emit the
-	// requested report before returning the fail-closed exit code.
-	expectedEvidenceDetail := ""
-	if cfg.ExpectedHead != "" {
-		actualHead := ""
-		if len(b.Records) > 0 {
-			actualHead = b.Records[len(b.Records)-1].Hash
-		}
-		if len(b.Records) == 0 || actualHead != cfg.ExpectedHead {
-			displayHead := actualHead
-			if displayHead == "" {
-				displayHead = "(none)"
-			}
-			expectedEvidenceDetail = fmt.Sprintf("expected final head %s does not match bundle head %s", cfg.ExpectedHead, displayHead)
-			fmt.Fprintf(stderr, "atb verify: %s\n", expectedEvidenceDetail)
-		}
-	}
+	// integrity failure. It is applied after evaluation with the expected
+	// signer so both local and remote verification share one implementation.
 
 	if cfg.Trace {
 		_ = verifyWithTrace(b, stderr)
@@ -181,56 +172,37 @@ func runVerifyWithConfigContext(ctx context.Context, cfg verifyCLIConfig, dryRun
 		fmt.Fprintf(stderr, "atb verify: %v\n", err)
 		return exitUserError
 	}
-	evalOpts := make([]verifypkg.EvaluateOption, 0, 1)
+	evalOpts := make([]verifypkg.EvaluateOption, 0, 3)
 	if corrOpt != nil {
 		evalOpts = append(evalOpts, corrOpt)
 	}
 	if cfg.StrictSourceSignatures {
 		evalOpts = append(evalOpts, verifypkg.WithStrictSourceSignatures(true))
 	}
+	if cfg.WithSnapshotCheck {
+		evalOpts = append(evalOpts, verifypkg.WithSnapshotCheck(true))
+	}
 	report, err := verifypkg.EvaluateBundle(verifypkg.EvaluateConfig{
 		BundlePath:    cfg.BundlePath,
 		Records:       b.Records,
 		Profiles:      selection.profiles,
 		AllApplicable: selection.allApplicable,
+		SnapshotCheck: cfg.WithSnapshotCheck,
 	}, evalOpts...)
 	if err != nil {
 		fmt.Fprintf(stderr, "atb verify: %v\n", err)
 		return exitSystemError
 	}
 	verifyReport := *report
-	if cfg.ExpectedSigner != "" {
-		if ok, detail := verifyExpectedSignerMatches(verifyReport.Signatures, cfg.ExpectedSigner, stderr); !ok {
-			if expectedEvidenceDetail != "" {
-				expectedEvidenceDetail += "; " + detail
-			} else {
-				expectedEvidenceDetail = detail
-			}
-		}
-	}
-	expectedEvidenceFailed := expectedEvidenceDetail != ""
-	if expectedEvidenceFailed {
-		verifyReport.ExpectedEvidenceFailure = expectedEvidenceDetail
-		verifyReport.InformationalNotes = append(verifyReport.InformationalNotes, expectedEvidenceDetail)
-	}
+	applyExpectedEvidenceChecks(&verifyReport, b, cfg, stderr)
 	// Fold the authoritative verdict into residual risk once, before any JSON
 	// encoding path, so diagnostic and stable output agree.
 	verifypkg.ApplyVerdict(&verifyReport)
-	snapshotCheckFailed := false
-	if cfg.WithSnapshotCheck {
-		snapshotFailures := verifypkg.VerifySnapshotHashes(b.Records)
-		if len(snapshotFailures) > 0 {
-			verifyReport.InformationalNotes = append(verifyReport.InformationalNotes, snapshotFailures...)
-			snapshotCheckFailed = true
-			verifyReport.ResidualRisk.Level = "Critical"
-		}
-	}
 	if cfg.WithAnchor && verifyReport.Integrity.ChainValid {
 		roots, err := loadVerifyRoots(cfg.RootsPath)
 		if err != nil {
-			if isLegacyJSONMode(cfg) {
-				result := newVerifyResult(cfg.BundlePath, b, "invalid")
-				_ = writeLegacyVerifyJSON(stdout, result, err)
+			if verifyWantsMachineJSON(cfg) {
+				_ = writeVerifyErrorJSON(stdout, cfg.BundlePath, "roots_load_error", err)
 			}
 			fmt.Fprintf(stderr, "atb verify: %v\n", err)
 			return classifyVerifyRootsError(err)
@@ -242,13 +214,12 @@ func runVerifyWithConfigContext(ctx context.Context, cfg verifyCLIConfig, dryRun
 		}()
 
 		anchorOut := stdout
-		if cfg.JSON || isLegacyJSONMode(cfg) {
+		if verifyWantsMachineJSON(cfg) {
 			anchorOut = io.Discard
 		}
 		if err := verifyBundleAnchor(cfg.BundlePath, b, anchorOut); err != nil {
-			if isLegacyJSONMode(cfg) {
-				result := newVerifyResult(cfg.BundlePath, b, "invalid")
-				_ = writeLegacyVerifyJSON(stdout, result, err)
+			if verifyWantsMachineJSON(cfg) {
+				_ = writeVerifyErrorJSON(stdout, cfg.BundlePath, "anchor_verification_error", err)
 			}
 			fmt.Fprintf(stderr, "atb verify: %v\n", err)
 			return exitIntegrityFailure
@@ -261,9 +232,6 @@ func runVerifyWithConfigContext(ctx context.Context, cfg verifyCLIConfig, dryRun
 			fmt.Fprintf(stderr, "atb verify: encode json output: %v\n", err)
 			return exitSystemError
 		}
-		if expectedEvidenceFailed || snapshotCheckFailed {
-			return exitIntegrityFailure
-		}
 		return verificationExitCode(verifyReport)
 	}
 
@@ -272,43 +240,10 @@ func runVerifyWithConfigContext(ctx context.Context, cfg verifyCLIConfig, dryRun
 			fmt.Fprintf(stderr, "atb verify: encode json output: %v\n", err)
 			return exitSystemError
 		}
-		if expectedEvidenceFailed || snapshotCheckFailed {
-			return exitIntegrityFailure
-		}
 		return verificationExitCode(verifyReport)
 	}
 
-	if isLegacyJSONMode(cfg) {
-		status := "valid"
-		if len(b.Records) == 0 {
-			status = "empty"
-		}
-		if !verifyReport.Integrity.ChainValid {
-			status = "invalid"
-		}
-
-		result := newVerifyResult(cfg.BundlePath, b, status)
-		if len(b.Records) == 0 {
-			result.Message = "bundle is empty - nothing to verify"
-		}
-		var verifyErr error
-		if verifyReport.Integrity.Error != "" {
-			verifyErr = errors.New(verifyReport.Integrity.Error)
-		}
-		_ = writeLegacyVerifyJSON(stdout, result, verifyErr)
-		if expectedEvidenceFailed {
-			return exitIntegrityFailure
-		}
-		if !verifyReport.Integrity.ChainValid {
-			return exitIntegrityFailure
-		}
-		return exitSuccess
-	}
-
 	renderVerifyText(stdout, verifyReport)
-	if expectedEvidenceFailed || snapshotCheckFailed {
-		return exitIntegrityFailure
-	}
 	return verificationExitCode(verifyReport)
 }
 
@@ -499,8 +434,16 @@ func parseVerifyCommandArgs(args []string) (verifyCLIConfig, error) {
 		if cfg.Schema || cfg.SchemaOut != "" {
 			return cfg, fmt.Errorf("--expected-signer and --expected-head cannot be used with --schema or --schema-out")
 		}
-		if cfg.RemoteURI != "" {
-			return cfg, fmt.Errorf("--expected-signer and --expected-head cannot be used with --remote")
+	}
+	if cfg.RemoteURI != "" {
+		if cfg.WithAnchor {
+			return cfg, fmt.Errorf("--with-anchor is not supported with --remote")
+		}
+		if cfg.RootsPath != "" {
+			return cfg, fmt.Errorf("--roots requires --with-anchor, which is not supported with --remote")
+		}
+		if cfg.CorroborationPolicyPath != "" {
+			return cfg, fmt.Errorf("--corroboration-policy requires --with-anchor, which is not supported with --remote")
 		}
 	}
 	return cfg, nil
@@ -575,19 +518,107 @@ func writeVerifySchema(cfg verifyCLIConfig, stdout, stderr io.Writer) int {
 }
 
 func verificationExitCode(report verifypkg.Report) int {
-	v := report.Verdict()
-	if !v.IntegrityValid || !v.SignaturesValid || !v.ExpectedEvidenceMatched {
+	return verificationVerdictExitCode(report.Verdict())
+}
+
+// verificationVerdictExitCode is the single exit decision shared by verify and
+// trust-report. Integrity, signature, expected-evidence and snapshot failures
+// are integrity failures (2); a profile-only failure is 3; a chain-only bundle
+// with no evaluated profile is a successful 0.
+func verificationVerdictExitCode(v verifypkg.Verdict) int {
+	if !v.IntegrityValid || !v.SignaturesValid || !v.ExpectedEvidenceMatched || !v.SnapshotPass {
 		return exitIntegrityFailure
 	}
 	if !v.Evaluated {
 		return exitSuccess
 	}
-	// A required-but-unverified anchor makes the verdict non-passing, exactly
-	// as the terminal text and stable report do.
 	if !v.Passed {
 		return exitVerifyFailure
 	}
 	return exitSuccess
+}
+
+// applyExpectedEvidenceChecks enforces operator-supplied expected signer and
+// final head commitments. Both local and remote verification use it so a
+// mismatch fails the same report, text output and exit code.
+func applyExpectedEvidenceChecks(report *verifypkg.Report, b *bundle.Bundle, cfg verifyCLIConfig, stderr io.Writer) {
+	if report == nil {
+		return
+	}
+	detail := ""
+	if cfg.ExpectedHead != "" {
+		actualHead := ""
+		if b != nil && len(b.Records) > 0 {
+			actualHead = b.Records[len(b.Records)-1].Hash
+		}
+		if b == nil || len(b.Records) == 0 || actualHead != cfg.ExpectedHead {
+			displayHead := actualHead
+			if displayHead == "" {
+				displayHead = "(none)"
+			}
+			detail = fmt.Sprintf("expected final head %s does not match bundle head %s", cfg.ExpectedHead, displayHead)
+			fmt.Fprintf(stderr, "atb verify: %s\n", detail)
+		}
+	}
+	if cfg.ExpectedSigner != "" {
+		ok, signerDetail := verifyExpectedSignerMatches(report.Signatures, cfg.ExpectedSigner, stderr)
+		if !ok {
+			if detail != "" {
+				detail += "; " + signerDetail
+			} else {
+				detail = signerDetail
+			}
+		}
+	}
+	if detail == "" {
+		return
+	}
+	report.ExpectedEvidenceFailure = detail
+	report.InformationalNotes = append(report.InformationalNotes, detail)
+}
+
+func verifyWantsMachineJSON(cfg verifyCLIConfig) bool {
+	return cfg.JSON || verifyWantsStructuredJSON(cfg)
+}
+
+func verifyLoadErrorCode(err error) string {
+	switch {
+	case isBundleLocked(err):
+		return "bundle_locked"
+	case errors.Is(err, os.ErrNotExist):
+		return "bundle_not_found"
+	case errors.Is(err, os.ErrPermission):
+		return "bundle_permission_denied"
+	case errors.Is(err, bundle.ErrMalformed):
+		return "bundle_parse_error"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "unmarshal"),
+		strings.Contains(msg, "parse manifest"),
+		strings.Contains(msg, "unsupported manifest version"):
+		return "bundle_parse_error"
+	default:
+		return "bundle_load_error"
+	}
+}
+
+func writeVerifyErrorJSON(w io.Writer, bundlePath, code string, err error) error {
+	message := ""
+	if err != nil {
+		message = err.Error()
+	}
+	return writeVerifierReportJSON(w, verifypkg.VerifierReport{
+		ReportVersion: verifypkg.VerifyReportVersion,
+		BundlePath:    bundlePath,
+		Pass:          false,
+		GateResult:    verifypkg.GateResult{Pass: false},
+		Failures:      []verifypkg.ReportFailure{},
+		Warnings:      []string{},
+		Notes:         []string{},
+		ResidualRisk:  verifypkg.ResidualRiskReport{Level: "Unknown", Drivers: []string{}, RecommendedNextEvidence: []string{}},
+		Error:         &verifypkg.ReportError{Code: code, Message: message},
+	})
 }
 
 func verifyExpectedSignerMatches(signatures []verifypkg.SignatureProvenance, expected string, stderr io.Writer) (bool, string) {
@@ -654,10 +685,6 @@ func validateVerifyBundle(b *bundle.Bundle) error {
 		return err
 	}
 	return nil
-}
-
-func isLegacyJSONMode(cfg verifyCLIConfig) bool {
-	return !cfg.JSON && cfg.LegacyFormat == formatJSON
 }
 
 func verifyWantsStructuredJSON(cfg verifyCLIConfig) bool {
@@ -819,6 +846,9 @@ func runVerifyRemote(cfg verifyCLIConfig, stdout, stderr io.Writer) int {
 		if push.IsNotFound(err) {
 			code = exitUserError
 		}
+		if verifyWantsMachineJSON(cfg) {
+			_ = writeVerifyErrorJSON(stdout, cfg.RemoteURI, "remote_download_error", err)
+		}
 		fmt.Fprintf(stderr, "atb verify: download %s: %v\n", cfg.RemoteURI, err)
 		return code
 	}
@@ -827,10 +857,16 @@ func runVerifyRemote(cfg verifyCLIConfig, stdout, stderr io.Writer) int {
 	// Load bundle from the S3 response stream.
 	b, err := bundle.LoadReader(out.Body)
 	if err != nil {
+		if verifyWantsMachineJSON(cfg) {
+			_ = writeVerifyErrorJSON(stdout, cfg.RemoteURI, verifyLoadErrorCode(err), err)
+		}
 		fmt.Fprintf(stderr, "atb verify: load remote bundle: %v\n", err)
 		return classifyVerifyBundleLoadError(err)
 	}
 	if err := validateVerifyBundle(b); err != nil {
+		if verifyWantsMachineJSON(cfg) {
+			_ = writeVerifyErrorJSON(stdout, cfg.RemoteURI, "bundle_validation_error", err)
+		}
 		fmt.Fprintf(stderr, "atb verify: load remote bundle: %v\n", err)
 		return exitUserError
 	}
@@ -847,21 +883,30 @@ func runVerifyRemote(cfg verifyCLIConfig, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "atb verify: %v\n", err)
 		return exitUserError
 	}
-	remoteEvalOpts := make([]verifypkg.EvaluateOption, 0, 1)
+	remoteEvalOpts := make([]verifypkg.EvaluateOption, 0, 3)
 	if corrOpt != nil {
 		remoteEvalOpts = append(remoteEvalOpts, corrOpt)
+	}
+	if cfg.StrictSourceSignatures {
+		remoteEvalOpts = append(remoteEvalOpts, verifypkg.WithStrictSourceSignatures(true))
+	}
+	if cfg.WithSnapshotCheck {
+		remoteEvalOpts = append(remoteEvalOpts, verifypkg.WithSnapshotCheck(true))
 	}
 	report, err := verifypkg.EvaluateBundle(verifypkg.EvaluateConfig{
 		BundlePath:    cfg.RemoteURI,
 		Records:       b.Records,
 		Profiles:      selection.profiles,
 		AllApplicable: selection.allApplicable,
+		SnapshotCheck: cfg.WithSnapshotCheck,
 	}, remoteEvalOpts...)
 	if err != nil {
 		fmt.Fprintf(stderr, "atb verify: %v\n", err)
 		return exitSystemError
 	}
 	verifyReport := *report
+	applyExpectedEvidenceChecks(&verifyReport, b, cfg, stderr)
+	verifypkg.ApplyVerdict(&verifyReport)
 
 	// Content-addressing check: computed head hash must match the hash in the key name.
 	keyHashOK := true
