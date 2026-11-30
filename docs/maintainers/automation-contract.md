@@ -99,6 +99,7 @@ Example valid event:
 - `cas_score` (optional): completeness assurance score when the profile supports CAS
 - `cas_grade` (optional): `High|Medium|Low|Insufficient`
 - `residual_risk`: string `Low|Medium|High|Critical` on the trust-report JSON (this is not the verify-report object)
+- `residual_risk_drivers` (optional): stable drivers from the same verification verdict used by `atb verify`, such as `signature_failure`, `expected_evidence_mismatch` and `snapshot_mismatch`
 - `chain`: hash-chain summary object
 - `anchoring`: TSA anchoring summary object
 - `sections[]`: profile-specific evidence sections

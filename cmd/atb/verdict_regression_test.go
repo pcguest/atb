@@ -154,6 +154,12 @@ func TestTrustReportMixedSignatureAllFormats(t *testing.T) {
 		if report.Pass {
 			t.Fatalf("mixed-signature trust report pass=true: %+v", report)
 		}
+		if report.ResidualRisk != "Critical" {
+			t.Fatalf("mixed-signature trust report residual_risk = %q, want Critical", report.ResidualRisk)
+		}
+		if !containsStringValue(report.ResidualRiskDrivers, "signature_failure") {
+			t.Fatalf("mixed-signature trust report missing signature_failure driver: %+v", report.ResidualRiskDrivers)
+		}
 	})
 }
 

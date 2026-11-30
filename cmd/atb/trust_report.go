@@ -118,30 +118,39 @@ func runTrustReportJSON(cfg trustReportConfig, stdout, stderr io.Writer) int {
 }
 
 // verifyTrustReportBundle computes the one verification report that drives
-// trust-report status, checks and exit code for every output format.
+// trust-report status, checks, residual risk and exit code for every output
+// format.
 func verifyTrustReportBundle(bundlePath, profileSpec string) (verifypkg.Report, string, error) {
 	b, err := bundle.Load(bundlePath)
 	if err != nil {
 		return verifypkg.Report{}, "", err
 	}
 
+	var report verifypkg.Report
+	profileID := ""
 	if strings.TrimSpace(profileSpec) == "" {
-		report := verifypkg.Verify(b, bundlePath, "")
-		profileID := ""
+		report = verifypkg.Verify(b, bundlePath, "")
 		if len(report.Profiles) > 0 {
 			profileID = report.Profiles[0].ProfileID
 		}
-		return report, profileID, nil
+	} else {
+		profile, resolvedProfileID, err := resolveTrustReportProfile(bundlePath, profileSpec)
+		if err != nil {
+			return verifypkg.Report{}, "", fmt.Errorf("%w: %w", errTrustReportProfile, err)
+		}
+		if profile == nil {
+			report = verifypkg.Verify(b, bundlePath, "")
+		} else {
+			report = verifypkg.VerifyWithProfile(b, bundlePath, profile)
+			profileID = resolvedProfileID
+		}
 	}
 
-	profile, resolvedProfileID, err := resolveTrustReportProfile(bundlePath, profileSpec)
-	if err != nil {
-		return verifypkg.Report{}, "", fmt.Errorf("%w: %w", errTrustReportProfile, err)
-	}
-	if profile == nil {
-		return verifypkg.Verify(b, bundlePath, ""), "", nil
-	}
-	return verifypkg.VerifyWithProfile(b, bundlePath, profile), resolvedProfileID, nil
+	// Verify and VerifyWithProfile do not fold the verdict into residual risk.
+	// Apply it once here so trust-report JSON matches atb verify for signature,
+	// expected-evidence and snapshot failures without lowering any existing risk.
+	verifypkg.ApplyVerdict(&report)
+	return report, profileID, nil
 }
 
 func parseTrustReportArgs(args []string) (trustReportConfig, error) {

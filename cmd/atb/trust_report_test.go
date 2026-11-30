@@ -380,6 +380,82 @@ func TestRunTrustReportJSON_NoProfileIsNotEvaluated(t *testing.T) {
 	}
 }
 
+func TestTrustReportResidualRiskParity(t *testing.T) {
+	cases := []struct {
+		name       string
+		mutate     func(*verifypkg.Report)
+		wantDriver string
+	}{
+		{
+			name: "signature failure",
+			mutate: func(report *verifypkg.Report) {
+				report.Signatures = []verifypkg.SignatureProvenance{
+					{Sequence: 8, Valid: false, Error: "signature mismatch"},
+					{Sequence: 9, Valid: true},
+				}
+			},
+			wantDriver: "signature_failure",
+		},
+		{
+			name: "expected head mismatch",
+			mutate: func(report *verifypkg.Report) {
+				report.ExpectedEvidenceFailure = "expected final head does not match bundle head"
+			},
+			wantDriver: "expected_evidence_mismatch",
+		},
+		{
+			name: "snapshot mismatch",
+			mutate: func(report *verifypkg.Report) {
+				report.SnapshotChecked = true
+				report.SnapshotFailures = []verifypkg.SnapshotFailure{{
+					Sequence: 2,
+					Detail:   "recorded bundle_hash does not match the recomputed prefix hash",
+				}}
+			},
+			wantDriver: "snapshot_mismatch",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := verifypkg.Report{
+				BundlePath: "bundle.atb",
+				Integrity:  verifypkg.IntegrityResult{ChainValid: true},
+				Profiles:   []verifypkg.ProfileResult{{Pass: true}},
+			}
+			tc.mutate(&report)
+			verifypkg.ApplyVerdict(&report)
+
+			trustReport := verifypkg.TrustReportFromVerify(report, nil)
+			if trustReport.Pass {
+				t.Fatalf("trust report pass=true: %+v", trustReport)
+			}
+			if trustReport.ResidualRisk != "Critical" {
+				t.Fatalf("residual_risk = %q, want Critical", trustReport.ResidualRisk)
+			}
+			if !containsStringValue(trustReport.ResidualRiskDrivers, tc.wantDriver) {
+				t.Fatalf("residual_risk_drivers = %v, want %q", trustReport.ResidualRiskDrivers, tc.wantDriver)
+			}
+		})
+	}
+}
+
+func TestVerifyTrustReportBundleAppliesVerdictRisk(t *testing.T) {
+	bundlePath := filepath.Join(t.TempDir(), "mixed.atb")
+	writeMixedSignatureBundle(t, bundlePath)
+
+	report, _, err := verifyTrustReportBundle(bundlePath, "")
+	if err != nil {
+		t.Fatalf("verifyTrustReportBundle: %v", err)
+	}
+	if report.ResidualRisk.Level != "Critical" {
+		t.Fatalf("verification residual_risk.level = %q, want Critical", report.ResidualRisk.Level)
+	}
+	if !containsStringValue(report.ResidualRisk.Drivers, "signature_failure") {
+		t.Fatalf("verification residual risk drivers = %v, want signature_failure", report.ResidualRisk.Drivers)
+	}
+}
+
 func trustReportSectionByTitle(t testing.TB, sections []verifypkg.TrustSection, title string) verifypkg.TrustSection {
 	t.Helper()
 	for _, section := range sections {
