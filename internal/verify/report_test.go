@@ -207,3 +207,66 @@ func TestReportFromVerifyPreservesChainIntegrityWithUnassessableCAS(t *testing.T
 		t.Fatalf("integrity_valid=false; intact hash chain must remain authoritative: %+v", report)
 	}
 }
+
+func TestReportFromVerify_InvalidEarlierSignatureCannotPass(t *testing.T) {
+	t.Parallel()
+
+	report := ReportFromVerify(Report{
+		BundlePath: "bundle.atb",
+		Integrity:  IntegrityResult{ChainValid: true},
+		Profiles:   []ProfileResult{{ProfileID: profileIDPrivilegedToolAction, Pass: true}},
+		Signatures: []SignatureProvenance{
+			{Sequence: 1, Valid: false, Error: "signature mismatch"},
+			{Sequence: 3, Valid: true},
+		},
+		ResidualRisk: ResidualRisk{Level: "Low"},
+	})
+
+	if report.Pass {
+		t.Fatal("stable report pass=true with an invalid earlier signature")
+	}
+	if report.GateResult.Pass {
+		t.Fatal("gate_result.pass=true with an invalid earlier signature")
+	}
+	found := false
+	for _, failure := range report.Failures {
+		if failure.Kind != "signature_failure" {
+			continue
+		}
+		if failure.ID == "signature:1" {
+			found = true
+			if failure.Detail != "signature mismatch" {
+				t.Fatalf("signature failure detail = %q, want %q", failure.Detail, "signature mismatch")
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("critical_failures = %+v, want signature:1 signature_failure", report.Failures)
+	}
+	if report.ResidualRisk.Level != "Critical" {
+		t.Fatalf("residual_risk.level = %q, want Critical", report.ResidualRisk.Level)
+	}
+	driverFound := false
+	for _, driver := range report.ResidualRisk.Drivers {
+		if driver == "signature_failure" {
+			driverFound = true
+		}
+	}
+	if !driverFound {
+		t.Fatalf("residual_risk.drivers = %v, want signature_failure", report.ResidualRisk.Drivers)
+	}
+
+	validReport := ReportFromVerify(Report{
+		BundlePath: "bundle.atb",
+		Integrity:  IntegrityResult{ChainValid: true},
+		Profiles:   []ProfileResult{{ProfileID: profileIDPrivilegedToolAction, Pass: true}},
+		Signatures: []SignatureProvenance{
+			{Sequence: 1, Valid: true},
+			{Sequence: 3, Valid: true},
+		},
+		ResidualRisk: ResidualRisk{Level: "Low"},
+	})
+	if !validReport.Pass || !validReport.GateResult.Pass {
+		t.Fatalf("valid two-signature report did not pass: pass=%v gate_result.pass=%v", validReport.Pass, validReport.GateResult.Pass)
+	}
+}

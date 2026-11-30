@@ -213,6 +213,9 @@ func runVerifyWithConfigContext(ctx context.Context, cfg verifyCLIConfig, dryRun
 		verifyReport.ExpectedEvidenceFailure = expectedEvidenceDetail
 		verifyReport.InformationalNotes = append(verifyReport.InformationalNotes, expectedEvidenceDetail)
 	}
+	// Fold the authoritative verdict into residual risk once, before any JSON
+	// encoding path, so diagnostic and stable output agree.
+	verifypkg.ApplyVerdict(&verifyReport)
 	snapshotCheckFailed := false
 	if cfg.WithSnapshotCheck {
 		snapshotFailures := verifypkg.VerifySnapshotHashes(b.Records)
@@ -572,23 +575,17 @@ func writeVerifySchema(cfg verifyCLIConfig, stdout, stderr io.Writer) int {
 }
 
 func verificationExitCode(report verifypkg.Report) int {
-	if !report.Integrity.ChainValid {
+	v := report.Verdict()
+	if !v.IntegrityValid || !v.SignaturesValid || !v.ExpectedEvidenceMatched {
 		return exitIntegrityFailure
 	}
-	if report.BundleSignature != nil && !report.BundleSignature.Verified {
-		return exitIntegrityFailure
+	if !v.Evaluated {
+		return exitSuccess
 	}
-	// The latest signature can be valid while an earlier signature record is
-	// not. Every recorded signature must authenticate the prefix it signed.
-	for _, signature := range report.Signatures {
-		if !signature.Valid {
-			return exitIntegrityFailure
-		}
-	}
-	for _, profile := range report.Profiles {
-		if !profile.Pass {
-			return exitVerifyFailure
-		}
+	// A required-but-unverified anchor makes the verdict non-passing, exactly
+	// as the terminal text and stable report do.
+	if !v.Passed {
+		return exitVerifyFailure
 	}
 	return exitSuccess
 }

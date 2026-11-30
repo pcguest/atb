@@ -120,6 +120,9 @@ func renderVerifyTerminalReport(w io.Writer, report verifypkg.Report) {
 			fmt.Fprintln(w, renderSignatureProvenanceLine(sig))
 		}
 	}
+	for _, failure := range report.Verdict().SignatureFailures {
+		fmt.Fprintf(w, "Signature failure at sequence %d: %s\n", failure.Sequence, failure.Detail)
+	}
 	fmt.Fprintln(w)
 
 	fmt.Fprintln(w, "CAS Scores")
@@ -580,16 +583,13 @@ func (r verifyTextRenderer) renderCASScores(w io.Writer, cas *verifypkg.CASResul
 }
 
 func (r verifyTextRenderer) renderVerificationStatus(report verifypkg.Report) string {
+	v := report.Verdict()
 	switch {
-	case report.ExpectedEvidenceFailure != "":
+	case !v.IntegrityValid || !v.SignaturesValid || !v.ExpectedEvidenceMatched:
 		return r.colourise("FAIL", ansiRed)
-	case !report.Integrity.ChainValid:
-		return r.colourise("FAIL", ansiRed)
-	case report.BundleSignature != nil && !report.BundleSignature.Verified:
-		return r.colourise("FAIL", ansiRed)
-	case len(report.Profiles) == 0:
+	case !v.Evaluated:
 		return r.colourise("NOT EVALUATED", ansiYellow)
-	case report.Profiles[0].Pass:
+	case v.Passed:
 		return r.colourise("PASS", ansiGreen)
 	default:
 		return r.colourise("FAIL", ansiRed)

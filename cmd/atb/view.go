@@ -400,6 +400,7 @@ func buildStartupProfileReports(b *bundle.Bundle, bundlePath string, profilePath
 }
 
 func startupProfileSummary(report verifypkg.Report) apiv1.ProfileReportSummary {
+	v := report.Verdict()
 	summary := apiv1.ProfileReportSummary{
 		ChainValid:       report.Integrity.ChainValid,
 		AnchorStatus:     report.Anchoring.Status,
@@ -426,11 +427,14 @@ func startupProfileSummary(report verifypkg.Report) apiv1.ProfileReportSummary {
 		profile := report.Profiles[0]
 		summary.ProfileID = profile.ProfileID
 		summary.ProfileVersion = profile.Version
-		summary.Pass = report.Integrity.ChainValid && profile.Pass
+		summary.Pass = v.Passed
 		summary.Warnings = append(summary.Warnings, profile.RequiredWarnings...)
 		for _, failure := range profile.CriticalFailures {
 			summary.CriticalFailures = append(summary.CriticalFailures, apiv1.FailureDTO{Kind: failure.Kind, Detail: failure.Detail})
 		}
+	}
+	for _, failure := range v.SignatureFailures {
+		summary.CriticalFailures = append(summary.CriticalFailures, apiv1.FailureDTO{Kind: "signature_failure", Detail: failure.Detail})
 	}
 	summary.Exclusions = append(summary.Exclusions, report.Exclusions...)
 	summary.ResidualRiskLevel = report.ResidualRisk.Level

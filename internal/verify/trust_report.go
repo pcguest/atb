@@ -121,7 +121,7 @@ func TrustReportFromVerify(r Report, b *bundle.Bundle) TrustReport {
 	profile := r.Profiles[0]
 	report.ProfileID = profile.ProfileID
 	report.WorkflowClass = profile.WorkflowClass
-	report.Pass = r.Integrity.ChainValid && profile.Pass
+	report.Pass = r.Verdict().Passed
 	if len(profile.RequiredWarnings) > 0 {
 		report.Warnings = append([]string(nil), profile.RequiredWarnings...)
 	}
