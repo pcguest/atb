@@ -208,7 +208,7 @@ func TestTrustReportRenderTextWithCAS(t *testing.T) {
 	got := out.String()
 
 	for _, want := range []string{
-		"CAS:",
+		"Coverage assessment (diagnostic):",
 		"  Profile:   atb.profile.privileged_tool_action",
 		"  Class:     privileged_tool_action",
 		"  Grade:     High  (0.87)",
@@ -241,7 +241,7 @@ func TestTrustReportRenderTextIncludesCheckDetails(t *testing.T) {
 				Key:    "obligation_profile",
 				Status: trust.StatusFail,
 				Checks: []trust.Check{
-					{ID: "profile_failure_1", Title: "Profile Critical Failure", Status: trust.StatusFail, Details: "missing_event: ai.human.approval required when actions execute"},
+					{ID: "profile_failure_1", Title: "Profile Critical Failure", Status: trust.StatusFail, Details: "required_when: ai.human.approval must precede ai.action.executed for the same action_id"},
 					{ID: "profile_warning_1", Title: "Profile Required Warning", Status: trust.StatusWarn, Details: "ai.human.approval required for high-impact action types"},
 				},
 			},
@@ -254,7 +254,7 @@ func TestTrustReportRenderTextIncludesCheckDetails(t *testing.T) {
 
 	for _, want := range []string{
 		"Check Details:",
-		"[FAIL] obligation_profile Profile Critical Failure: missing_event: ai.human.approval required when actions execute",
+		"[FAIL] obligation_profile Profile Critical Failure: required_when: ai.human.approval must precede ai.action.executed for the same action_id",
 		"[WARN] obligation_profile Profile Required Warning: ai.human.approval required for high-impact action types",
 	} {
 		if !strings.Contains(got, want) {
@@ -344,7 +344,7 @@ func TestRunTrustReportJSON_RAGUsesTrustReportSections(t *testing.T) {
 	}
 }
 
-func TestRunTrustReportJSON_NoProfileReturnsExitOne(t *testing.T) {
+func TestRunTrustReportJSON_NoProfileIsNotEvaluated(t *testing.T) {
 	bundlePath := filepath.Join(t.TempDir(), "bundle.atb")
 	b := newTestBundle(t)
 	appendTestBundleEventWithOptions(t, b, "agent.run", map[string]any{
@@ -358,8 +358,8 @@ func TestRunTrustReportJSON_NoProfileReturnsExitOne(t *testing.T) {
 	var stderr bytes.Buffer
 
 	exitCode := runTrustReport([]string{bundlePath, "--format", "json"}, &stdout, &stderr)
-	if exitCode != exitUserError {
-		t.Fatalf("runTrustReport() exit code = %d, want %d, stderr=%s", exitCode, exitUserError, stderr.String())
+	if exitCode != exitSuccess {
+		t.Fatalf("runTrustReport() exit code = %d, want %d, stderr=%s", exitCode, exitSuccess, stderr.String())
 	}
 
 	var report verifypkg.TrustReport
@@ -377,6 +377,82 @@ func TestRunTrustReportJSON_NoProfileReturnsExitOne(t *testing.T) {
 	}
 	if len(report.Sections) != 0 {
 		t.Fatalf("expected no sections, got %+v", report.Sections)
+	}
+}
+
+func TestTrustReportResidualRiskParity(t *testing.T) {
+	cases := []struct {
+		name       string
+		mutate     func(*verifypkg.Report)
+		wantDriver string
+	}{
+		{
+			name: "signature failure",
+			mutate: func(report *verifypkg.Report) {
+				report.Signatures = []verifypkg.SignatureProvenance{
+					{Sequence: 8, Valid: false, Error: "signature mismatch"},
+					{Sequence: 9, Valid: true},
+				}
+			},
+			wantDriver: "signature_failure",
+		},
+		{
+			name: "expected head mismatch",
+			mutate: func(report *verifypkg.Report) {
+				report.ExpectedEvidenceFailure = "expected final head does not match bundle head"
+			},
+			wantDriver: "expected_evidence_mismatch",
+		},
+		{
+			name: "snapshot mismatch",
+			mutate: func(report *verifypkg.Report) {
+				report.SnapshotChecked = true
+				report.SnapshotFailures = []verifypkg.SnapshotFailure{{
+					Sequence: 2,
+					Detail:   "recorded bundle_hash does not match the recomputed prefix hash",
+				}}
+			},
+			wantDriver: "snapshot_mismatch",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := verifypkg.Report{
+				BundlePath: "bundle.atb",
+				Integrity:  verifypkg.IntegrityResult{ChainValid: true},
+				Profiles:   []verifypkg.ProfileResult{{Pass: true}},
+			}
+			tc.mutate(&report)
+			verifypkg.ApplyVerdict(&report)
+
+			trustReport := verifypkg.TrustReportFromVerify(report, nil)
+			if trustReport.Pass {
+				t.Fatalf("trust report pass=true: %+v", trustReport)
+			}
+			if trustReport.ResidualRisk != "Critical" {
+				t.Fatalf("residual_risk = %q, want Critical", trustReport.ResidualRisk)
+			}
+			if !containsStringValue(trustReport.ResidualRiskDrivers, tc.wantDriver) {
+				t.Fatalf("residual_risk_drivers = %v, want %q", trustReport.ResidualRiskDrivers, tc.wantDriver)
+			}
+		})
+	}
+}
+
+func TestVerifyTrustReportBundleAppliesVerdictRisk(t *testing.T) {
+	bundlePath := filepath.Join(t.TempDir(), "mixed.atb")
+	writeMixedSignatureBundle(t, bundlePath)
+
+	report, _, err := verifyTrustReportBundle(bundlePath, "")
+	if err != nil {
+		t.Fatalf("verifyTrustReportBundle: %v", err)
+	}
+	if report.ResidualRisk.Level != "Critical" {
+		t.Fatalf("verification residual_risk.level = %q, want Critical", report.ResidualRisk.Level)
+	}
+	if !containsStringValue(report.ResidualRisk.Drivers, "signature_failure") {
+		t.Fatalf("verification residual risk drivers = %v, want signature_failure", report.ResidualRisk.Drivers)
 	}
 }
 

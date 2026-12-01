@@ -107,7 +107,8 @@ func renderVerifyTerminalReport(w io.Writer, report verifypkg.Report) {
 		fmt.Fprintln(w, "Signature present: no")
 	} else {
 		fmt.Fprintf(w, "Signature present: %s\n", yesNo(report.BundleSignature.Present))
-		fmt.Fprintf(w, "Signature verified: %s\n", yesNo(report.BundleSignature.Verified))
+		fmt.Fprintf(w, "Latest signature verified: %s\n", yesNo(latestSignatureValid(report)))
+		fmt.Fprintf(w, "All signatures verified: %s\n", allSignaturesLabel(report))
 		if report.BundleSignature.BundleHash != "" {
 			fmt.Fprintf(w, "Bundle hash: %s\n", report.BundleSignature.BundleHash)
 		}
@@ -116,9 +117,16 @@ func renderVerifyTerminalReport(w io.Writer, report verifypkg.Report) {
 		}
 	}
 	if len(report.Signatures) > 0 {
+		if report.BundleSignature == nil {
+			fmt.Fprintf(w, "Latest signature verified: %s\n", yesNo(latestSignatureValid(report)))
+			fmt.Fprintf(w, "All signatures verified: %s\n", allSignaturesLabel(report))
+		}
 		for _, sig := range report.Signatures {
 			fmt.Fprintln(w, renderSignatureProvenanceLine(sig))
 		}
+	}
+	for _, failure := range report.Verdict().SignatureFailures {
+		fmt.Fprintf(w, "Signature failure at sequence %d: %s\n", failure.Sequence, failure.Detail)
 	}
 	fmt.Fprintln(w)
 
@@ -146,6 +154,13 @@ func renderVerifyTerminalReport(w io.Writer, report verifypkg.Report) {
 		for _, exclusion := range report.Exclusions {
 			renderer.renderLine(w, verifyOutputLine{status: verifyLineNote, text: exclusion})
 		}
+	}
+
+	if report.ExpectedEvidenceFailure != "" {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "Expected Evidence")
+		fmt.Fprintln(w)
+		renderer.renderLine(w, verifyOutputLine{status: verifyLineFail, text: report.ExpectedEvidenceFailure})
 	}
 
 	fmt.Fprintln(w)
@@ -242,6 +257,33 @@ func collectVerifySummaryIssues(report verifypkg.Report, limit int) []verifyOutp
 		lines = append(lines, verifyOutputLine{
 			status: verifyLineFail,
 			text:   report.Integrity.Error,
+		})
+	}
+
+	if report.ExpectedEvidenceFailure != "" {
+		lines = append(lines, verifyOutputLine{
+			status: verifyLineFail,
+			text:   report.ExpectedEvidenceFailure + " [CRITICAL FAIL]",
+		})
+	}
+
+	for _, failure := range report.Verdict().SignatureFailures {
+		if len(lines) >= limit {
+			return lines
+		}
+		lines = append(lines, verifyOutputLine{
+			status: verifyLineFail,
+			text:   fmt.Sprintf("signature mismatch at sequence %d: %s [CRITICAL FAIL]", failure.Sequence, failure.Detail),
+		})
+	}
+
+	for _, failure := range report.Verdict().SnapshotFailures {
+		if len(lines) >= limit {
+			return lines
+		}
+		lines = append(lines, verifyOutputLine{
+			status: verifyLineFail,
+			text:   failure.String() + " [CRITICAL FAIL]",
 		})
 	}
 
@@ -573,14 +615,13 @@ func (r verifyTextRenderer) renderCASScores(w io.Writer, cas *verifypkg.CASResul
 }
 
 func (r verifyTextRenderer) renderVerificationStatus(report verifypkg.Report) string {
+	v := report.Verdict()
 	switch {
-	case !report.Integrity.ChainValid:
+	case !v.IntegrityValid || !v.SignaturesValid || !v.ExpectedEvidenceMatched || !v.SnapshotPass:
 		return r.colourise("FAIL", ansiRed)
-	case report.BundleSignature != nil && !report.BundleSignature.Verified:
-		return r.colourise("FAIL", ansiRed)
-	case len(report.Profiles) == 0:
+	case !v.Evaluated:
 		return r.colourise("NOT EVALUATED", ansiYellow)
-	case report.Profiles[0].Pass:
+	case v.Passed:
 		return r.colourise("PASS", ansiGreen)
 	default:
 		return r.colourise("FAIL", ansiRed)
@@ -616,6 +657,28 @@ func yesNo(value bool) string {
 		return "yes"
 	}
 	return "no"
+}
+
+func latestSignatureValid(report verifypkg.Report) bool {
+	if len(report.Signatures) > 0 {
+		return report.Signatures[len(report.Signatures)-1].Valid
+	}
+	return report.BundleSignature != nil && report.BundleSignature.Verified
+}
+
+func allSignaturesLabel(report verifypkg.Report) string {
+	v := report.Verdict()
+	if v.SignaturesValid {
+		return "yes"
+	}
+	failures := len(v.SignatureFailures)
+	if failures == 0 {
+		return "no"
+	}
+	if failures == 1 {
+		return "no (1 failure)"
+	}
+	return fmt.Sprintf("no (%d failures)", failures)
 }
 
 // renderSignatureProvenanceLine produces the canonical one-liner used in

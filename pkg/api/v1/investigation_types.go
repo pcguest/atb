@@ -97,6 +97,10 @@ type InvestigationTrustResponse struct {
 	IntegrityValid        bool     `json:"integrity_valid"`
 	Canonicalisation      string   `json:"canonicalisation"`
 	SignatureStatus       string   `json:"signature_status"`
+	SignaturesTotal       int      `json:"signatures_total"`
+	SignaturesValid       int      `json:"signatures_valid"`
+	AllSignaturesValid    bool     `json:"all_signatures_valid"`
+	LatestSignatureValid  bool     `json:"latest_signature_valid"`
 	AnchorStatus          string   `json:"anchor_status"`
 	AnchorPresent         bool     `json:"anchor_present"`
 	ProfileID             string   `json:"profile_id,omitempty"`

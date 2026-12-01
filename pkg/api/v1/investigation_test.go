@@ -136,6 +136,79 @@ func TestInvestigationTrustDoesNotClaimAbsenceWithoutEvaluation(t *testing.T) {
 	}
 }
 
+func TestInvestigationTrustAggregatesSignatureResults(t *testing.T) {
+	bundlePath, b := createRichTestBundle(t)
+
+	cases := []struct {
+		name       string
+		signatures []verifypkg.SignatureProvenance
+		wantStatus string
+		wantTotal  int
+		wantValid  int
+		wantAll    bool
+		wantLatest bool
+	}{
+		{
+			name: "mixed earlier invalid later valid",
+			signatures: []verifypkg.SignatureProvenance{
+				{Sequence: 8, Valid: false, Error: "signature mismatch"},
+				{Sequence: 9, Valid: true},
+			},
+			wantStatus: "partial",
+			wantTotal:  2,
+			wantValid:  1,
+			wantAll:    false,
+			wantLatest: true,
+		},
+		{
+			name:       "single valid",
+			signatures: []verifypkg.SignatureProvenance{{Sequence: 9, Valid: true}},
+			wantStatus: "verified",
+			wantTotal:  1,
+			wantValid:  1,
+			wantAll:    true,
+			wantLatest: true,
+		},
+		{
+			name: "all invalid",
+			signatures: []verifypkg.SignatureProvenance{
+				{Sequence: 8, Valid: false},
+				{Sequence: 9, Valid: false},
+			},
+			wantStatus: "failed",
+			wantTotal:  2,
+			wantValid:  0,
+			wantAll:    false,
+			wantLatest: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, handler := buildTestAPIServer(t, APIConfig{
+				BundlePath:     bundlePath,
+				Bundle:         b,
+				VerifierReport: &verifypkg.VerifierReport{Signatures: tc.signatures},
+			})
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/v1/investigation/trust", nil))
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status: got %d want %d body=%s", rr.Code, http.StatusOK, rr.Body.String())
+			}
+			got := decodeResponseJSON[InvestigationTrustResponse](t, rr)
+			if got.SignatureStatus != tc.wantStatus {
+				t.Fatalf("signature_status = %q, want %q", got.SignatureStatus, tc.wantStatus)
+			}
+			if got.SignaturesTotal != tc.wantTotal || got.SignaturesValid != tc.wantValid {
+				t.Fatalf("signature counts = %d/%d, want %d/%d", got.SignaturesValid, got.SignaturesTotal, tc.wantValid, tc.wantTotal)
+			}
+			if got.AllSignaturesValid != tc.wantAll || got.LatestSignatureValid != tc.wantLatest {
+				t.Fatalf("signature flags = all:%v latest:%v, want all:%v latest:%v", got.AllSignaturesValid, got.LatestSignatureValid, tc.wantAll, tc.wantLatest)
+			}
+		})
+	}
+}
+
 func TestInvestigationTrustDistinguishesAnchorPresence(t *testing.T) {
 	bundlePath, b := createRichTestBundle(t)
 	cases := []struct {

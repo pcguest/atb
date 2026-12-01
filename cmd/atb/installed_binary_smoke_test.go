@@ -83,7 +83,7 @@ func TestInstalledBinarySmokeFlow(t *testing.T) {
 		t.Fatalf("expected no critical failures for generic workflow, got %+v", verifyResult.Failures)
 	}
 
-	trustReport := runCLIJSONExpectExitCode[verifypkg.TrustReport](t, exitUserError, binaryPath, bundleDir, "trust-report", "--format", "json")
+	trustReport := runCLIJSONExpectExitCode[verifypkg.TrustReport](t, exitSuccess, binaryPath, bundleDir, "trust-report", "--format", "json")
 	if trustReport.Pass {
 		t.Fatalf("expected no-profile trust report to remain unpassed, got %+v", trustReport)
 	}
@@ -130,10 +130,10 @@ func TestInstalledBinarySmokeFlow(t *testing.T) {
 	if err := json.Unmarshal(readZipFile(t, zr.File, "evidence/reports/trust-report.json"), &exportedTrustReport); err != nil {
 		t.Fatalf("decode exported trust report: %v", err)
 	}
-	if exportedTrustReport.Gate.Status != trust.StatusPass {
+	if exportedTrustReport.Gate.Status != trust.StatusNotEvaluated {
 		t.Fatalf("unexpected exported trust gate status: %+v", exportedTrustReport.Gate)
 	}
-	if exportedTrustReport.Status != trust.StatusPass {
+	if exportedTrustReport.Status != trust.StatusNotEvaluated {
 		t.Fatalf("unexpected exported trust report status: %+v", exportedTrustReport)
 	}
 

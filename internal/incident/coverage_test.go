@@ -103,6 +103,21 @@ func TestIncidentFormattingHelpers(t *testing.T) {
 		t.Fatalf("valid summary=%q", got)
 	}
 
+	mixed := []verify.SignatureProvenance{
+		{Sequence: 8, Valid: false, Error: "signature mismatch"},
+		{Sequence: 9, Valid: true},
+	}
+	got = signatureSummary(mixed)
+	for _, want := range []string{"2 signatures", "1 valid, 1 invalid", "all valid: no", "latest: valid", "failed sequences: 8"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("mixed signature summary=%q missing %q", got, want)
+		}
+	}
+	total, valid, allValid, latestValid, failed := aggregateSignatures(mixed)
+	if total != 2 || valid != 1 || allValid || !latestValid || len(failed) != 1 || failed[0] != 8 {
+		t.Fatalf("aggregateSignatures(mixed)=%d,%d,%v,%v,%v", total, valid, allValid, latestValid, failed)
+	}
+
 	if got := actorLabel(sessionindex.ActorSummary{DisplayName: "Patrick", Email: "p@example.com"}); got != "Patrick <p@example.com>" {
 		t.Fatalf("full actor=%q", got)
 	}

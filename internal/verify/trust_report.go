@@ -25,6 +25,7 @@ type TrustReport struct {
 	CASScore                float64                     `json:"cas_score,omitempty"`
 	CASGrade                string                      `json:"cas_grade,omitempty"`
 	ResidualRisk            string                      `json:"residual_risk"`
+	ResidualRiskDrivers     []string                    `json:"residual_risk_drivers,omitempty"`
 	Chain                   TrustChainSection           `json:"chain"`
 	Anchoring               TrustAnchorSection          `json:"anchoring"`
 	Sections                []TrustSection              `json:"sections"`
@@ -68,8 +69,9 @@ type TrustSection struct {
 
 func TrustReportFromVerify(r Report, b *bundle.Bundle) TrustReport {
 	report := TrustReport{
-		BundlePath:   r.BundlePath,
-		ResidualRisk: r.ResidualRisk.Level,
+		BundlePath:          r.BundlePath,
+		ResidualRisk:        r.ResidualRisk.Level,
+		ResidualRiskDrivers: append([]string(nil), r.ResidualRisk.Drivers...),
 		Chain: TrustChainSection{
 			Valid:            r.Integrity.ChainValid,
 			FirstSeq:         r.Integrity.FirstSeq,
@@ -121,7 +123,7 @@ func TrustReportFromVerify(r Report, b *bundle.Bundle) TrustReport {
 	profile := r.Profiles[0]
 	report.ProfileID = profile.ProfileID
 	report.WorkflowClass = profile.WorkflowClass
-	report.Pass = r.Integrity.ChainValid && profile.Pass
+	report.Pass = r.Verdict().Passed
 	if len(profile.RequiredWarnings) > 0 {
 		report.Warnings = append([]string(nil), profile.RequiredWarnings...)
 	}

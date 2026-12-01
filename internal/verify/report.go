@@ -2,6 +2,7 @@
 package verify
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -36,9 +37,21 @@ type VerifierReport struct {
 	Notes                []string                       `json:"informational_notes"`
 	Exclusions           []string                       `json:"exclusions,omitempty"`
 	Signatures           []SignatureProvenance          `json:"signatures,omitempty"`
+	LatestSignatureValid bool                           `json:"latest_signature_valid"`
+	AllSignaturesValid   bool                           `json:"all_signatures_valid"`
+	SnapshotChecked      bool                           `json:"snapshot_checked,omitempty"`
+	SnapshotFailures     []SnapshotFailure              `json:"snapshot_failures,omitempty"`
 	ProvabilityGaps      []ProvabilityGap               `json:"provability_gaps,omitempty"`
 	ReviewerIdentities   []identityevidence.Evidence    `json:"reviewer_identities,omitempty"`
 	ResidualRisk         ResidualRiskReport             `json:"residual_risk"`
+	Error                *ReportError                   `json:"error,omitempty"`
+}
+
+// ReportError is the stable machine-readable error emitted when a bundle
+// cannot be loaded or validated in JSON mode.
+type ReportError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 type ReportFailure struct {
@@ -54,20 +67,35 @@ type ResidualRiskReport struct {
 }
 
 func ReportFromVerify(r Report) VerifierReport {
+	v := r.Verdict()
+
+	// Fold verdict-critical drivers into a local copy so the stable projection
+	// matches the diagnostic report without mutating the caller's Report.
+	riskSource := r
+	riskSource.ResidualRisk.Drivers = append([]string(nil), r.ResidualRisk.Drivers...)
+	riskSource.ResidualRisk.RecommendedNextEvidence = append([]string(nil), r.ResidualRisk.RecommendedNextEvidence...)
+	applyVerdictRisk(&riskSource, v)
+
 	report := VerifierReport{
 		ReportVersion:  VerifyReportVersion,
 		BundlePath:     r.BundlePath,
 		Retrospective:  r.Retrospective,
-		IntegrityValid: r.Integrity.ChainValid,
-		GateResult:     gateResultFromVerify(r, false),
+		Pass:           v.Passed,
+		IntegrityValid: v.IntegrityValid,
+		GateResult:     gateResultFromVerdict(v),
 		Failures:       []ReportFailure{},
 		Warnings:       []string{},
 		Notes:          []string{},
 		ResidualRisk: ResidualRiskReport{
-			Level:                   r.ResidualRisk.Level,
-			Drivers:                 append([]string(nil), r.ResidualRisk.Drivers...),
-			RecommendedNextEvidence: append([]string(nil), r.ResidualRisk.RecommendedNextEvidence...),
+			Level:                   riskSource.ResidualRisk.Level,
+			Drivers:                 append([]string(nil), riskSource.ResidualRisk.Drivers...),
+			RecommendedNextEvidence: append([]string(nil), riskSource.ResidualRisk.RecommendedNextEvidence...),
 		},
+	}
+
+	report.SnapshotChecked = r.SnapshotChecked
+	if len(r.SnapshotFailures) > 0 {
+		report.SnapshotFailures = append([]SnapshotFailure(nil), r.SnapshotFailures...)
 	}
 
 	if len(r.Exclusions) > 0 {
@@ -77,8 +105,9 @@ func ReportFromVerify(r Report) VerifierReport {
 	if len(r.Signatures) > 0 {
 		report.Signatures = append([]SignatureProvenance(nil), r.Signatures...)
 	}
+	report.LatestSignatureValid, report.AllSignaturesValid = signatureAggregate(r)
 
-	if !r.Integrity.ChainValid {
+	if !v.IntegrityValid {
 		detail := strings.TrimSpace(r.Integrity.Error)
 		if detail == "" {
 			detail = "bundle hash chain is invalid"
@@ -87,6 +116,33 @@ func ReportFromVerify(r Report) VerifierReport {
 			ID:     "integrity:chain",
 			Kind:   "integrity_failure",
 			Detail: detail,
+		})
+	}
+
+	for _, failure := range v.SignatureFailures {
+		report.Failures = append(report.Failures, ReportFailure{
+			ID:     fmt.Sprintf("signature:%d", failure.Sequence),
+			Kind:   "signature_failure",
+			Detail: failure.Detail,
+		})
+	}
+
+	for _, failure := range v.SnapshotFailures {
+		report.Failures = append(report.Failures, ReportFailure{
+			ID:     fmt.Sprintf("snapshot:%d", failure.Sequence),
+			Kind:   "snapshot_failure",
+			Detail: failure.Detail,
+		})
+	}
+
+	// Expected evidence is an operator-supplied commitment (expected signer or
+	// final head). A mismatch is a critical failure even when the recorded
+	// obligations pass, so it must not be projected as pass:true.
+	if !v.ExpectedEvidenceMatched {
+		report.Failures = append(report.Failures, ReportFailure{
+			ID:     "expected_evidence",
+			Kind:   "expected_evidence_mismatch",
+			Detail: v.ExpectedEvidenceFailure,
 		})
 	}
 
@@ -125,10 +181,8 @@ func ReportFromVerify(r Report) VerifierReport {
 	}
 
 	profile := r.Profiles[0]
-	report.GateResult = gateResultFromVerify(r, profile.Pass)
 	report.ProfileID = profile.ProfileID
 	report.ProfileVersion = profile.Version
-	report.Pass = report.GateResult.Pass
 	for _, failure := range profile.CriticalFailures {
 		report.Failures = append(report.Failures, ReportFailure(failure))
 	}
@@ -151,17 +205,32 @@ func ReportFromVerifyWithBundle(r Report, b *bundle.Bundle) VerifierReport {
 	return report
 }
 
-func gateResultFromVerify(r Report, profilePass bool) GateResult {
-	result := GateResult{
-		Pass:           r.Integrity.ChainValid && profilePass,
-		ChainValid:     r.Integrity.ChainValid,
-		ProfilePass:    profilePass,
-		AnchorRequired: r.Anchoring.AnchorRequired,
+func signatureAggregate(r Report) (latestValid bool, allValid bool) {
+	if len(r.Signatures) > 0 {
+		allValid = true
+		for _, sig := range r.Signatures {
+			if !sig.Valid {
+				allValid = false
+			}
+		}
+		return r.Signatures[len(r.Signatures)-1].Valid, allValid
 	}
-	if r.Anchoring.AnchorRequired {
-		anchorPass := r.Anchoring.TSAVerified || r.Anchoring.Status == string(anchorStatusVerified)
+	if r.BundleSignature != nil && r.BundleSignature.Present {
+		return r.BundleSignature.Verified, r.BundleSignature.Verified
+	}
+	return false, false
+}
+
+func gateResultFromVerdict(v Verdict) GateResult {
+	result := GateResult{
+		Pass:           v.Passed,
+		ChainValid:     v.IntegrityValid,
+		ProfilePass:    v.ProfilePass,
+		AnchorRequired: v.AnchorRequired,
+	}
+	if v.AnchorRequired {
+		anchorPass := v.AnchorPass
 		result.AnchorPass = &anchorPass
-		result.Pass = result.Pass && anchorPass
 	}
 	return result
 }

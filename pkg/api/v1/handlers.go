@@ -628,7 +628,7 @@ func (s *APIServer) handleBundleLocate(w http.ResponseWriter, r *http.Request) {
 	if !s.requireRole(w, r, atbauth.RoleViewer) {
 		return
 	}
-	raw := strings.TrimSpace(r.URL.Query().Get("locator"))
+	raw := r.URL.Query().Get("locator")
 	if raw == "" {
 		writeJSON(w, http.StatusBadRequest, APIError{Error: "locator query parameter is required"})
 		return
@@ -1001,6 +1001,7 @@ func (s *APIServer) handleBundleVerifyReport(w http.ResponseWriter, r *http.Requ
 
 // verifyReportToSummary converts an internal verify.Report to the API summary shape.
 func verifyReportToSummary(r verifypkg.Report) ProfileReportSummary {
+	v := r.Verdict()
 	summary := ProfileReportSummary{
 		ChainValid:       r.Integrity.ChainValid,
 		AnchorStatus:     r.Anchoring.Status,
@@ -1041,11 +1042,14 @@ func verifyReportToSummary(r verifypkg.Report) ProfileReportSummary {
 		p := r.Profiles[0]
 		summary.ProfileID = p.ProfileID
 		summary.ProfileVersion = p.Version
-		summary.Pass = r.Integrity.ChainValid && p.Pass
+		summary.Pass = v.Passed
 		for _, f := range p.CriticalFailures {
 			summary.CriticalFailures = append(summary.CriticalFailures, FailureDTO{Kind: f.Kind, Detail: f.Detail})
 		}
 		summary.Warnings = append([]string{}, p.RequiredWarnings...)
+	}
+	for _, f := range v.SignatureFailures {
+		summary.CriticalFailures = append(summary.CriticalFailures, FailureDTO{Kind: "signature_failure", Detail: f.Detail})
 	}
 
 	if len(r.ProvabilityGaps) > 0 {

@@ -49,6 +49,8 @@ This is the **stable automation contract**. For chain internals, nested `integri
     "Limitation: retrieval completeness beyond recorded corpus/version. | Mitigation: ai.retrieval.executed with corpus metadata (L2). | Residual: corpus content not attested."
   ],
   "signatures": [],
+  "latest_signature_valid": false,
+  "all_signatures_valid": false,
   "provability_gaps": [],
   "residual_risk": {
     "level": "Low",
@@ -80,6 +82,11 @@ This is the **stable automation contract**. For chain internals, nested `integri
 | `informational_notes` | array[string] | Non-blocking verification notes. |
 | `exclusions` | array[string] | Profile blind-spot declarations (out-of-scope items). |
 | `signatures` | array | Bundle and source signature provenance when present. |
+| `latest_signature_valid` | boolean | Whether the latest recorded signature verified. False when no signature was recorded. |
+| `all_signatures_valid` | boolean | Whether every recorded signature verified. False when no signature was recorded or any signature failed. |
+| `snapshot_checked` | boolean | Optional. True when snapshot obligations were requested for this evaluation. |
+| `snapshot_failures` | array | Optional. Structured snapshot failures: `sequence`, `detail`. Each also appears in `critical_failures` with kind `snapshot_failure` and id `snapshot:<seq>`. |
+| `error` | object | Optional. Stable machine error (`code`, `message`) emitted when a bundle cannot be loaded or validated. |
 | `provability_gaps` | array | Known provability limitations with mitigation guidance. |
 | `residual_risk` | object | Residual risk assessment (see below). |
 
@@ -109,6 +116,22 @@ This is the **stable automation contract**. For chain internals, nested `integri
 | `drivers` | array[string] | Optional risk drivers. |
 | `recommended_next_evidence` | array[string] | Optional suggested instrumentation. |
 
+## Stable error contract
+
+When a bundle cannot be loaded, parsed or validated in either machine mode
+(`--format json` or `--json`), ATB writes one `verify.report.v1` document to
+stdout before returning a non-zero exit. The document has:
+
+- `report_version: "verify.report.v1"`
+- `pass: false` and `gate_result.pass: false`
+- `error: { "code": "...", "message": "..." }`
+- empty `critical_failures`, `required_warnings`, `informational_notes`
+- empty `residual_risk.drivers` and `residual_risk.recommended_next_evidence`
+
+The human-readable error remains on stderr. Error codes are stable strings
+such as `bundle_not_found`, `bundle_parse_error`, `bundle_validation_error`,
+`bundle_permission_denied`, `bundle_locked` and `bundle_load_error`.
+
 ## Remote verify extension
 
 When using `atb verify --remote s3://...`, the response wraps `VerifierReport` with:
@@ -122,7 +145,7 @@ When using `atb verify --remote s3://...`, the response wraps `VerifierReport` w
 ## Semantics
 
 - `--format json` is profile-oriented and stable for CI/automation.
-- A bundle can be internally intact (`chain_valid: true`) and still return `pass: false` when required evidence is missing, and also when no profile was evaluated. For an intact unsigned bundle with no profile, `profile_id` is empty, `profile_pass` is false, `critical_failures` is empty, and the process exits 0. A broken chain with no profile sets `chain_valid` false, records an integrity failure in `critical_failures`, and exits 2. A present signature that does not verify also exits 2 while `chain_valid` can stay true. A failed selected profile exits 3 and fills `critical_failures`.
+- A bundle can be internally intact (`chain_valid: true`) and still return `pass: false` when required evidence is missing, and also when no profile was evaluated. For an intact unsigned bundle with no profile, `profile_id` is empty, `profile_pass` is false, `critical_failures` is empty, and the process exits 0. A broken chain with no profile sets `chain_valid` false, records an integrity failure in `critical_failures`, and exits 2. A present signature that does not verify also exits 2 while `chain_valid` can stay true. A failed selected profile exits 3 and fills `critical_failures`. A requested snapshot check (`--with-snapshot-check`) that fails is an integrity failure: `pass` and `gate_result.pass` are false, `critical_failures` contains a `snapshot_failure`, and the process exits 2.
 - `cas_score` reflects base weighted completeness, not `effective_score` after corroboration bonus. Use `--json` for bonus details.
 - CAS is diagnostic when `profile_pass` is false; it does not overturn a failed chain or a failed profile.
 - Diagnostic `--json` can set `anchoring.status` to `failed` when `anchor_present` and `anchor_required` are both false. That legacy label means no anchor record was present. It does not mean a timestamp token was checked. See [What verification means](../verification-meaning.md#absent-optional-anchor).
@@ -132,8 +155,8 @@ When using `atb verify --remote s3://...`, the response wraps `VerifierReport` w
 - If `profile_id` is empty, no profile was evaluated. `pass: false` alone does not prove the hash chain failed: read `chain_valid` and `critical_failures`. Rerun with `--profile <id>` when a profile assessment is required.
 - If `pass` is false and `critical_failures` is non-empty, inspect those failures. An empty `critical_failures` array does not by itself mean the profile passed.
 - If `pass` is true but `residual_risk.level` is `Medium` or higher, review `required_warnings`, `sub_scores`, and the [CAS guide](../evidence/cas.md).
-- Machine-readable contract: `atb verify --schema` prints frozen JSON Schema (`verify.report.v1.schema.3`); `atb verify --schema --schema-out path.json` writes it to disk.
+- Machine-readable contract: `atb verify --schema` prints frozen JSON Schema (`verify.report.v1.schema.4`); `atb verify --schema --schema-out path.json` writes it to disk.
 
 ## Schema versioning
 
-`verify.report.v1.schema.3` is the current custody contract (`pkg/custody.VerifyReportSchemaVersion`). It adds optional coverage and integrity fields (`coverage_score`, `coverage_grade`, `assessment_coverage`, `dimension_assessments`, `integrity_valid`, `assurance_valid`). The embedded schema sets `additionalProperties: false`. `coverage_score` is omitted when `integrity_valid` is false; `cas_score` remains `0` on integrity failure for existing consumers. Future additions require `verify.report.v1.schema.4` or `verify.report.v2` for semantic changes.
+`verify.report.v1.schema.4` is the current custody contract (`pkg/custody.VerifyReportSchemaVersion`). It adds optional signature aggregate fields (`latest_signature_valid`, `all_signatures_valid`), snapshot fields (`snapshot_checked`, `snapshot_failures`), and the stable load/validation `error` object. The embedded schema sets `additionalProperties: false`. `coverage_score` is omitted when `integrity_valid` is false; `cas_score` remains `0` on integrity failure for existing consumers. Future additions require another schema increment or `verify.report.v2` for semantic changes.

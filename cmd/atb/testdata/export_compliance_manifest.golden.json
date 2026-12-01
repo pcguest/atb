@@ -63,6 +63,7 @@
     "UK DSIT AI Code of Practice"
   ],
   "verify_result": {
+    "all_signatures_valid": false,
     "assessment_coverage": 0.9,
     "assurance_valid": true,
     "bundle_path": "NORMALISED",
@@ -130,6 +131,7 @@
       "Limitation: retrieval completeness beyond recorded corpus/version. | Mitigation: ai.retrieval.executed with corpus metadata (L2). | Residual: corpus content not attested."
     ],
     "integrity_valid": true,
+    "latest_signature_valid": false,
     "obligations": [
       {
         "event_type": "atb.bundle.manifest",

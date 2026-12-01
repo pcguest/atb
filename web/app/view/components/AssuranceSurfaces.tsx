@@ -25,6 +25,12 @@ const operationLabel: Record<string, string> = {
 };
 const evidenceState = (value: string) =>
   !value || value.toLowerCase() === "absent" ? "Absent from recorded evidence" : human(value);
+const signatureState = (data: InvestigationTrust) => {
+  if (data.signature_status === "partial" && data.signatures_total > 0) {
+    return `Partial (${data.signatures_valid} of ${data.signatures_total} valid)`;
+  }
+  return evidenceState(data.signature_status);
+};
 
 function RecordLink({
   seq,
@@ -547,7 +553,7 @@ export function TrustSurface({
       <h2 className="text-sm font-semibold">Verification metadata</h2>
       <dl className="grid gap-px overflow-hidden rounded-lg border border-border bg-border sm:grid-cols-2 xl:grid-cols-4">
         {[
-          ["Signature", data.signature_status, "Verifier signature assessment"],
+          ["Signature", signatureState(data), "Verifier signature assessment"],
           ["Anchor", anchorDisplay, "Verifier anchoring assessment"],
           ["Custody", data.custody_state, "Recorded custody assessment"],
           ["Canonicalisation", data.canonicalisation, "Bundle canonicalisation contract"],

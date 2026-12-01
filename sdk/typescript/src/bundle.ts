@@ -2,7 +2,15 @@
  * ATB Bundle — the primary interface for creating and managing ATB trace bundles.
  */
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  writeFileSync,
+} from "node:fs";
 import {
   createHash,
   createPrivateKey,
@@ -16,6 +24,8 @@ import { dirname } from "node:path";
 import { derToP1363 } from "./asn1.js";
 import { decryptBundle, encryptBundle } from "./encrypt.js";
 import {
+  isRecordedSeq,
+  MAX_ABS_SEQ,
   normalizeOptionalIdentity,
   parseEvent,
   type AppendIdentityOptions,
@@ -28,9 +38,82 @@ const DEFAULT_PATH = "run.atb/bundle.atb";
 const MANIFEST_EVENT_TYPE = "atb.bundle.manifest";
 const SIGNATURE_EVENT_TYPE = "atb.bundle.signature";
 const MANIFEST_VERSION = "1";
+// Highest manifest version this SDK can read. Mirrors
+// internal/bundle.ManifestVersionMax. Higher versions are rejected before any
+// hash or signature evidence is produced.
+export const MAX_MANIFEST_VERSION = 3;
+// Reported for versions known to be unsupported whose integer part is not
+// meaningful (non-finite numbers, oversized digit strings, or fractions just
+// above the maximum). It must be greater than MAX_MANIFEST_VERSION.
+const UNSUPPORTED_VERSION_SENTINEL = MAX_MANIFEST_VERSION + 1;
 export const MAX_LINE_SIZE_BYTES = 16 * 1024 * 1024;
 export const MAX_BUNDLE_SIZE_BYTES = 512 * 1024 * 1024;
 export const MAX_BUNDLE_RECORDS = 1_000_000;
+
+const READ_CHUNK_SIZE_BYTES = 64 * 1024;
+
+/**
+ * One chunk read used by {@link readChunksBounded}.
+ *
+ * Fills `buffer` from `offset` for up to `length` bytes and returns the number
+ * of bytes read, or `0` at end of file. A return value below `length` is a
+ * short read, not end of file.
+ */
+export type ReadChunk = (
+  buffer: Buffer,
+  offset: number,
+  length: number
+) => number;
+
+/**
+ * Read at most `maxBytes + 1` bytes through `read`, in bounded chunks.
+ *
+ * Reading the extra byte lets the caller detect oversized input instead of
+ * allocating memory proportional to an untrusted file's size before rejecting
+ * it. The loop also bounds the read when the underlying file grows
+ * concurrently.
+ *
+ * Only a `0`-byte read ends the loop: a short read (`n < want`) is not EOF, so
+ * the remaining bytes are read instead of silently truncating the input.
+ *
+ * Exported so tests can inject short reads. It is not part of the package's
+ * public API and is not re-exported from `index.ts`.
+ */
+export function readChunksBounded(read: ReadChunk, maxBytes: number): Buffer {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (total <= maxBytes) {
+    const want = Math.max(
+      1,
+      Math.floor(Math.min(READ_CHUNK_SIZE_BYTES, maxBytes + 1 - total))
+    );
+    const buffer = Buffer.allocUnsafe(want);
+    const readBytes = read(buffer, 0, want);
+    if (readBytes === 0) break;
+    // Clamp a reader that reports more than it was asked for so the returned
+    // buffer never grows past the configured bound.
+    const got = Math.min(readBytes, want);
+    chunks.push(got === want ? buffer : buffer.subarray(0, got));
+    total += got;
+  }
+  return Buffer.concat(chunks, total);
+}
+
+/**
+ * Read at most `maxBytes + 1` bytes from `path` through
+ * {@link readChunksBounded}.
+ */
+function readFileBounded(path: string, maxBytes: number): Buffer {
+  const fd = openSync(path, "r");
+  try {
+    return readChunksBounded(
+      (buffer, offset, length) => readSync(fd, buffer, offset, length, null),
+      maxBytes
+    );
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /** Resource bounds applied while loading an untrusted bundle. */
 export interface BundleLoadLimits {
@@ -43,6 +126,25 @@ export class BundleResourceLimitError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "BundleResourceLimitError";
+  }
+}
+
+/**
+ * Raised when a bundle declares a manifest version this SDK cannot read.
+ *
+ * This is deliberately not an {@link ATBVerificationError}: the bundle may be
+ * intact, but this SDK is too old to interpret it. Callers should upgrade the
+ * SDK rather than treat the bundle as tampered.
+ */
+export class UnsupportedManifestVersionError extends Error {
+  readonly version: number;
+
+  constructor(version: number) {
+    super(
+      `atb: unsupported manifest version ${version}: this bundle requires a newer version of the SDK`
+    );
+    this.name = "UnsupportedManifestVersionError";
+    this.version = version;
   }
 }
 
@@ -80,6 +182,296 @@ function normalizeOptionalField(
   }
   return trimmed;
 }
+
+/**
+ * @param records Bundle records in order.
+ * @returns The determinable integer manifest version, or `undefined` when the
+ * recorded value is not determinable as an integer.
+ *
+ * Returns 1 when there is no manifest record or the version is absent/empty.
+ */
+function recordedManifestVersion(records: ATBRecord[]): number | undefined {
+  if (records.length === 0) {
+    return 1;
+  }
+  const first = records[0].event;
+  if (first.type !== MANIFEST_EVENT_TYPE) {
+    return 1;
+  }
+
+  const data = first.data;
+  if (typeof data === "string") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      return undefined;
+    }
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed)
+    ) {
+      return undefined;
+    }
+    return coerceManifestVersion((parsed as Record<string, unknown>).version);
+  }
+  if (data !== null && typeof data === "object" && !Array.isArray(data)) {
+    return coerceManifestVersion((data as Record<string, unknown>).version);
+  }
+  return undefined;
+}
+
+/**
+ * @param value Recorded `version` field.
+ * @returns Supported integer version, 1 for absent/empty, or `undefined` when
+ * no leading integer is determinable. Finite numbers above the maximum and
+ * strings whose leading decimal-digit run is above the maximum are reported as
+ * a sentinel greater than the maximum so the guard rejects them. Booleans and
+ * strings without a leading digit remain non-determinable for legacy
+ * compatibility.
+ */
+function coerceManifestVersion(value: unknown): number | undefined {
+  if (value === undefined || value === null) {
+    return 1;
+  }
+  if (typeof value === "boolean") {
+    return undefined;
+  }
+  if (value === "") {
+    return 1;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return UNSUPPORTED_VERSION_SENTINEL;
+    }
+    if (value > MAX_MANIFEST_VERSION) {
+      const truncated = Math.trunc(value);
+      // A fraction just above the maximum (e.g. 3.5) truncates to a supported
+      // integer, but the recorded value itself is still newer than this SDK
+      // supports, so report the sentinel.
+      return truncated > MAX_MANIFEST_VERSION
+        ? truncated
+        : UNSUPPORTED_VERSION_SENTINEL;
+    }
+    return Number.isInteger(value) ? value : undefined;
+  }
+  if (typeof value === "string") {
+    // Mirror Go's Sscanf("%d") behaviour: trim surrounding whitespace and read
+    // the leading decimal-digit run, ignoring any suffix. A missing digit run
+    // remains non-determinable for legacy compatibility.
+    const match = /^[0-9]+/.exec(value.trim());
+    if (match === null) {
+      return undefined;
+    }
+    const digits = match[0];
+    if (digits.length > 18) {
+      return UNSUPPORTED_VERSION_SENTINEL;
+    }
+    return Number(digits);
+  }
+  return undefined;
+}
+
+function skipJSONWhitespace(text: string, index: number): number {
+  while (index < text.length && /\s/.test(text[index])) {
+    index += 1;
+  }
+  return index;
+}
+
+function readJSONStringToken(
+  text: string,
+  start: number
+): { value: string; end: number } | undefined {
+  let index = start + 1;
+  while (index < text.length) {
+    const char = text[index];
+    if (char === "\\") {
+      index += 2;
+      continue;
+    }
+    if (char === '"') {
+      try {
+        return {
+          value: JSON.parse(text.slice(start, index + 1)) as string,
+          end: index + 1,
+        };
+      } catch {
+        return undefined;
+      }
+    }
+    index += 1;
+  }
+  return undefined;
+}
+
+function skipJSONValue(text: string, start: number): number | undefined {
+  const char = text[start];
+  if (char === undefined) {
+    return undefined;
+  }
+  if (char === '"') {
+    const string = readJSONStringToken(text, start);
+    return string?.end;
+  }
+  if (char === "{" || char === "[") {
+    let depth = 0;
+    let index = start;
+    while (index < text.length) {
+      const current = text[index];
+      if (current === '"') {
+        const string = readJSONStringToken(text, index);
+        if (string === undefined) {
+          return undefined;
+        }
+        index = string.end;
+        continue;
+      }
+      if (current === "{" || current === "[") {
+        depth += 1;
+      } else if (current === "}" || current === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          return index + 1;
+        }
+      }
+      index += 1;
+    }
+    return undefined;
+  }
+  let index = start;
+  while (
+    index < text.length &&
+    !",}]".includes(text[index]) &&
+    !/\s/.test(text[index])
+  ) {
+    index += 1;
+  }
+  return index;
+}
+
+function readJSONValueToken(text: string, start: number): string | undefined {
+  const char = text[start];
+  if (char === undefined) {
+    return undefined;
+  }
+  if (char === '"') {
+    const string = readJSONStringToken(text, start);
+    return string === undefined ? undefined : text.slice(start, string.end);
+  }
+  if (char === "-" || (char >= "0" && char <= "9")) {
+    let index = start;
+    while (index < text.length && /[-+0-9.eE]/.test(text[index])) {
+      index += 1;
+    }
+    return text.slice(start, index);
+  }
+  if (char === "t" || char === "f" || char === "n") {
+    let index = start;
+    while (index < text.length && /[a-zA-Z]/.test(text[index])) {
+      index += 1;
+    }
+    return text.slice(start, index);
+  }
+  return undefined;
+}
+
+function seqTokensInObject(text: string, start: number): string[] {
+  const tokens: string[] = [];
+  let index = start + 1;
+  while (index < text.length) {
+    index = skipJSONWhitespace(text, index);
+    if (text[index] === "}") {
+      return tokens;
+    }
+    if (text[index] === ",") {
+      index += 1;
+      continue;
+    }
+    if (text[index] !== '"') {
+      return tokens;
+    }
+    const key = readJSONStringToken(text, index);
+    if (key === undefined) {
+      return tokens;
+    }
+    index = skipJSONWhitespace(text, key.end);
+    if (text[index] !== ":") {
+      return tokens;
+    }
+    index = skipJSONWhitespace(text, index + 1);
+    if (key.value === "seq") {
+      const token = readJSONValueToken(text, index);
+      if (token !== undefined) {
+        tokens.push(token);
+      }
+    }
+    const next = skipJSONValue(text, index);
+    if (next === undefined) {
+      return tokens;
+    }
+    index = next;
+  }
+  return tokens;
+}
+
+/**
+ * Return the raw JSON tokens recorded for every top-level `event.seq` member
+ * of a record line, or an empty array when no such member is present.
+ *
+ * This is a deliberately narrow text scan performed before `JSON.parse`, which
+ * would normalise `1.0` and `1e0` to the number `1` and lose the distinction
+ * between an integer lexeme and a non-integer one. Only the record's top-level
+ * `event` object is inspected; numeric tokens in `event.data` (including
+ * nested objects that contain their own `seq` key) are skipped, so floats in
+ * payload data remain valid. Duplicate `seq` members are all returned, so a
+ * non-integer lexeme cannot hide behind a first integer member. A line this
+ * scanner does not recognise is left for `JSON.parse`/`parseEvent` to reject.
+ *
+ * @param line One trimmed NDJSON record line.
+ * @returns The raw `event.seq` tokens, for example `["1"]` or `["1", "1.0"]`.
+ */
+function recordedSeqTokens(line: string): string[] {
+  let index = skipJSONWhitespace(line, 0);
+  if (line[index] !== "{") {
+    return [];
+  }
+  index += 1;
+  while (index < line.length) {
+    index = skipJSONWhitespace(line, index);
+    if (line[index] === "}") {
+      return [];
+    }
+    if (line[index] === ",") {
+      index += 1;
+      continue;
+    }
+    if (line[index] !== '"') {
+      return [];
+    }
+    const key = readJSONStringToken(line, index);
+    if (key === undefined) {
+      return [];
+    }
+    index = skipJSONWhitespace(line, key.end);
+    if (line[index] !== ":") {
+      return [];
+    }
+    index = skipJSONWhitespace(line, index + 1);
+    if (key.value === "event" && line[index] === "{") {
+      return seqTokensInObject(line, index);
+    }
+    const next = skipJSONValue(line, index);
+    if (next === undefined) {
+      return [];
+    }
+    index = next;
+  }
+  return [];
+}
+
+const INTEGER_LEXEME = /^-?\d+$/;
 
 function withDerivedChain(event: Event, seq: number, prevHash: string): Event {
   const out: Event = {
@@ -234,16 +626,55 @@ export class Bundle {
    * Verify the integrity of the entire bundle.
    *
    * @returns Signature evidence gathered while verifying the chain.
-   * @throws ATBVerificationError when a record hash does not match.
+   * @throws UnsupportedManifestVersionError when the manifest version is newer
+   * than this SDK supports.
+   * @throws ATBVerificationError when a record hash, stored `seq`, or stored
+   * `prev_hash` does not match its expected chain value. A recorded `seq` must
+   * be a JSON integer lexeme within the signed 53-bit range
+   * (`|seq| <= 9007199254740991`); booleans, floats, and out-of-range values
+   * are rejected rather than coerced.
    */
   verify(): VerifyResult {
+    this.assertSupportedManifestVersion();
     let prev = GENESIS_HASH;
     const hasManifest = this.hasManifestRecord();
     for (let i = 0; i < this.records.length; i++) {
       const record = this.records[i];
+      const storedSeq = record.event.seq;
+      const storedPrevHash = record.event.prev_hash;
       const seq = hasManifest ? (i === 0 ? 0 : i) : i + 1;
+      if (!isRecordedSeq(storedSeq)) {
+        throw new ATBVerificationError(
+          `sequence mismatch at index ${i}: recorded seq must be an integer within ±${MAX_ABS_SEQ}, got ${String(
+            storedSeq
+          )}`,
+          i,
+          record.hash,
+          ""
+        );
+      }
       const event = withDerivedChain(record.event, seq, prev);
       const computed = computeHash(event, prev);
+      if (storedSeq !== seq) {
+        throw new ATBVerificationError(
+          `sequence mismatch at index ${i}: expected seq ${seq}, got seq ${String(
+            storedSeq
+          )}`,
+          i,
+          record.hash,
+          computed
+        );
+      }
+      if (storedPrevHash !== prev) {
+        throw new ATBVerificationError(
+          `prev_hash mismatch at index ${i}: expected ${prev}, got ${String(
+            storedPrevHash
+          )}`,
+          i,
+          record.hash,
+          computed
+        );
+      }
       if (computed !== record.hash) {
         throw new ATBVerificationError(
           `Tamper detected at event ${i + 1}: expected ${record.hash}, computed ${computed}`,
@@ -262,9 +693,12 @@ export class Bundle {
    *
    * @param path Optional bundle path to use as the raw signature source.
    * @returns Signature evidence entries in bundle order.
+   * @throws UnsupportedManifestVersionError when the manifest version is newer
+   * than this SDK supports.
    * @throws Error when a signature record declares an unsupported algorithm.
    */
   signatures(path?: string): SignatureEvidence[] {
+    this.assertSupportedManifestVersion();
     const raw = this.signatureSourceBytes(path);
     const out: SignatureEvidence[] = [];
     for (let i = 0; i < this.records.length; i++) {
@@ -300,9 +734,12 @@ export class Bundle {
    *
    * @param path Optional bundle path to use as the raw signature source.
    * @returns Promise resolving to signature evidence entries in bundle order.
+   * @throws UnsupportedManifestVersionError when the manifest version is newer
+   * than this SDK supports.
    * @throws Error when signature parsing or verification setup fails.
    */
   async signaturesAsync(path?: string): Promise<SignatureEvidence[]> {
+    this.assertSupportedManifestVersion();
     const raw = this.signatureSourceBytes(path);
     const out: SignatureEvidence[] = [];
     for (let i = 0; i < this.records.length; i++) {
@@ -441,7 +878,7 @@ export class Bundle {
     }
     const bundle = new Bundle({ path: target });
     bundle.records.length = 0;
-    const raw = readFileSync(target);
+    const raw = readFileBounded(target, maxBytes);
     if (raw.byteLength > maxBytes) {
       throw new BundleResourceLimitError(
         `bundle exceeds maximum size of ${maxBytes} bytes`
@@ -463,6 +900,12 @@ export class Bundle {
           `bundle exceeds maximum record count of ${maxRecords}`
         );
       }
+      const seqTokens = recordedSeqTokens(trimmed);
+      if (seqTokens.some((token) => !INTEGER_LEXEME.test(token))) {
+        throw new TypeError(
+          `invalid record at line ${i + 1}: event.seq must be a JSON integer lexeme, got ${seqTokens.join(", ")}`
+        );
+      }
       const raw = JSON.parse(trimmed) as Record<string, unknown>;
       if (
         !raw ||
@@ -477,6 +920,7 @@ export class Bundle {
         hash: raw.hash,
       });
     }
+    bundle.assertSupportedManifestVersion();
     bundle.rawBytes = raw;
     return bundle;
   }
@@ -486,10 +930,13 @@ export class Bundle {
    *
    * @param password Password used for key derivation.
    * @returns Encrypted ATBE bytes.
+   * @throws UnsupportedManifestVersionError when the manifest version is newer
+   * than this SDK supports.
    * @throws ATBVerificationError when the bundle fails verification first.
    * @throws EncryptError when encryption fails.
    */
   async encrypt(password: string): Promise<Uint8Array> {
+    this.assertSupportedManifestVersion();
     this.verify();
     return encryptBundle(this.records, password);
   }
@@ -500,6 +947,8 @@ export class Bundle {
    * @param password Password used for key derivation.
    * @param data ATBE wire bytes.
    * @returns Verified bundle instance.
+   * @throws UnsupportedManifestVersionError when the decrypted manifest version
+   * is newer than this SDK supports.
    * @throws EncryptError when decryption or payload verification fails.
    * @throws ATBVerificationError when the resulting bundle chain fails.
    */
@@ -508,6 +957,7 @@ export class Bundle {
     const bundle = new Bundle();
     bundle.records.length = 0;
     bundle.records.push(...decoded.records);
+    bundle.assertSupportedManifestVersion();
     bundle.verify();
     return bundle;
   }
@@ -522,6 +972,19 @@ export class Bundle {
       this.records.length > 0 &&
       this.records[0].event.type === MANIFEST_EVENT_TYPE
     );
+  }
+
+  /**
+   * Reject manifests that declare a version newer than this SDK reads.
+   *
+   * @throws UnsupportedManifestVersionError when the determinable recorded
+   * version is greater than the supported maximum.
+   */
+  private assertSupportedManifestVersion(): void {
+    const version = recordedManifestVersion(this.records);
+    if (version !== undefined && version > MAX_MANIFEST_VERSION) {
+      throw new UnsupportedManifestVersionError(version);
+    }
   }
 
   private createManifestRecord(): ATBRecord {

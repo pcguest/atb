@@ -2,6 +2,7 @@
 package profiles
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -204,6 +205,7 @@ func evaluateRequiredWhenRules(
 
 		targetType := rule.Type
 		targetRecords := recordsByType[targetType]
+		var targetIndex *requiredWhenTargetIndex
 
 		for _, cond := range rule.RequiredWhen {
 			conditionType := cond.WhenType
@@ -222,6 +224,19 @@ func evaluateRequiredWhenRules(
 					Kind:   "missing_event",
 					Detail: detail,
 				})
+				continue
+			}
+
+			if cond.Before {
+				if targetIndex == nil {
+					targetIndex = newRequiredWhenTargetIndex(targetRecords)
+				}
+				orderedConditions := orderedConditionIndices(conditionRecords)
+				usedTargets := make(map[int]struct{})
+				usedIdentities := make(map[string]struct{})
+				for _, conditionIndex := range orderedConditions {
+					evaluateRequiredWhenBefore(result, targetType, targetIndex, conditionType, conditionRecords[conditionIndex], cond, usedTargets, usedIdentities)
+				}
 				continue
 			}
 
@@ -263,6 +278,200 @@ func evaluateRequiredWhenRules(
 			}
 		}
 	}
+}
+
+// orderedConditionIndices returns the condition record indices ordered by
+// parsed event timestamp, preserving the original order for equal timestamps.
+// Timestamps are parsed once rather than inside the sort comparator.
+func orderedConditionIndices(records []bundle.Record) []int {
+	order := make([]int, len(records))
+	times := make([]time.Time, len(records))
+	for index, record := range records {
+		order[index] = index
+		times[index], _, _ = parseEventTimestamp(record)
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		return times[order[i]].Before(times[order[j]])
+	})
+	return order
+}
+
+// requiredWhenTargetIndex caches the per-target-record data that
+// required_when :before correlation needs: identity, parsed timestamp validity,
+// and (lazily, per match field) correlation keys. It is built once per rule so
+// condition records no longer rescan and reparse every target record.
+type requiredWhenTargetIndex struct {
+	records    []bundle.Record
+	identities []string
+	times      []time.Time
+	valid      []bool
+	byField    map[string]map[string][]int
+}
+
+func newRequiredWhenTargetIndex(records []bundle.Record) *requiredWhenTargetIndex {
+	index := &requiredWhenTargetIndex{
+		records:    records,
+		identities: make([]string, len(records)),
+		times:      make([]time.Time, len(records)),
+		valid:      make([]bool, len(records)),
+		byField:    make(map[string]map[string][]int),
+	}
+	for position, record := range records {
+		index.identities[position] = targetRecordIdentity(record)
+		parsed, present, err := parseEventTimestamp(record)
+		index.times[position] = parsed
+		index.valid[position] = present && err == nil
+	}
+	return index
+}
+
+// fieldIndex returns target record positions keyed by matchField, in ascending
+// record order. Records with an empty correlation key can never match a
+// condition record (whose key is non-empty when this is called), so they are
+// omitted.
+func (index *requiredWhenTargetIndex) fieldIndex(matchField string) map[string][]int {
+	matchField = strings.TrimSpace(matchField)
+	if byKey, ok := index.byField[matchField]; ok {
+		return byKey
+	}
+	byKey := make(map[string][]int)
+	for position, record := range index.records {
+		key := fieldString(record, matchField)
+		if key == "" {
+			continue
+		}
+		byKey[key] = append(byKey[key], position)
+	}
+	index.byField[matchField] = byKey
+	return byKey
+}
+
+func evaluateRequiredWhenBefore(
+	result *EvaluationResult,
+	targetType string,
+	targets *requiredWhenTargetIndex,
+	conditionType string,
+	conditionRecord bundle.Record,
+	cond requiredWhenRule,
+	usedTargets map[int]struct{},
+	usedIdentities map[string]struct{},
+) {
+	matchField := strings.TrimSpace(cond.MatchField)
+	key := fieldString(conditionRecord, matchField)
+	if key == "" {
+		result.CriticalFailures = append(result.CriticalFailures, CriticalFailure{
+			ID:     requiredWhenCorrelationID(targetType, conditionType),
+			Kind:   "missing_correlation_field",
+			Detail: fmt.Sprintf("required_when: %s cannot be correlated to %s because %s is missing field %s", targetType, conditionType, conditionType, matchField),
+		})
+		return
+	}
+
+	correlated := targets.fieldIndex(matchField)[key]
+	if len(correlated) == 0 {
+		result.CriticalFailures = append(result.CriticalFailures, CriticalFailure{
+			ID:     requiredWhenID(targetType, conditionType),
+			Kind:   "missing_correlated_event",
+			Detail: fmt.Sprintf("required_when: no %s with %s=%s for %s", targetType, matchField, key, conditionType),
+		})
+		return
+	}
+
+	conditionTime, conditionPresent, conditionErr := parseEventTimestamp(conditionRecord)
+	if !conditionPresent || conditionErr != nil {
+		reason := "missing"
+		if conditionErr != nil {
+			reason = "invalid"
+		}
+		result.CriticalFailures = append(result.CriticalFailures, CriticalFailure{
+			ID:     requiredWhenID(targetType, conditionType),
+			Kind:   "temporal_unknown",
+			Detail: fmt.Sprintf("required_when: cannot establish %s before %s because %s timestamp is %s", targetType, conditionType, conditionType, reason),
+		})
+		return
+	}
+
+	anyValidTargetTS := false
+	anyUnusedTarget := false
+	anyUnusedValidTargetTS := false
+	anyUnusedBefore := false
+	chosen := -1
+	for _, index := range correlated {
+		identity := targets.identities[index]
+		_, indexUsed := usedTargets[index]
+		identityUsed := false
+		if identity != "" {
+			_, identityUsed = usedIdentities[identity]
+		}
+		used := indexUsed || identityUsed
+		if !used {
+			anyUnusedTarget = true
+		}
+		if !targets.valid[index] {
+			continue
+		}
+		anyValidTargetTS = true
+		if used {
+			continue
+		}
+		anyUnusedValidTargetTS = true
+		if targets.times[index].Before(conditionTime) {
+			anyUnusedBefore = true
+			if chosen == -1 {
+				chosen = index
+			}
+		}
+	}
+
+	if chosen != -1 {
+		usedTargets[chosen] = struct{}{}
+		if identity := targets.identities[chosen]; identity != "" {
+			usedIdentities[identity] = struct{}{}
+		}
+		return
+	}
+	if !anyValidTargetTS {
+		result.CriticalFailures = append(result.CriticalFailures, CriticalFailure{
+			ID:     requiredWhenID(targetType, conditionType),
+			Kind:   "temporal_unknown",
+			Detail: fmt.Sprintf("required_when: cannot establish %s before %s because %s timestamps are missing or invalid", targetType, conditionType, targetType),
+		})
+		return
+	}
+	if anyUnusedTarget && !anyUnusedValidTargetTS {
+		result.CriticalFailures = append(result.CriticalFailures, CriticalFailure{
+			ID:     requiredWhenID(targetType, conditionType),
+			Kind:   "temporal_unknown",
+			Detail: fmt.Sprintf("required_when: cannot establish %s before %s because %s timestamps are missing or invalid", targetType, conditionType, targetType),
+		})
+		return
+	}
+	if anyUnusedValidTargetTS && !anyUnusedBefore {
+		result.CriticalFailures = append(result.CriticalFailures, CriticalFailure{
+			ID:     requiredWhenID(targetType, conditionType),
+			Kind:   "temporal_violation",
+			Detail: fmt.Sprintf("required_when: %s must occur before %s for %s=%s", targetType, conditionType, matchField, key),
+		})
+		return
+	}
+	result.CriticalFailures = append(result.CriticalFailures, CriticalFailure{
+		ID:     requiredWhenID(targetType, conditionType),
+		Kind:   "reused_correlated_event",
+		Detail: fmt.Sprintf("required_when: %s for %s=%s has already been used for another %s", targetType, matchField, key, conditionType),
+	})
+}
+
+// targetRecordIdentity returns a deterministic identity for a target record so
+// that byte-identical records cannot satisfy more than one condition record.
+// Timestamp is included alongside the event type and Data because records that
+// differ only in timestamp are distinct events. An empty identity means the
+// record cannot be identified deterministically and is never treated as reused.
+func targetRecordIdentity(record bundle.Record) string {
+	encoded, err := json.Marshal(record.Event.Data)
+	if err != nil {
+		return ""
+	}
+	return record.Event.Type + "\x00" + record.Event.Timestamp + "\x00" + string(encoded)
 }
 
 func requiredWhenConditionTimestampWarning(targetType string, conditionType string, present bool, err error) string {
@@ -330,6 +539,10 @@ func relationPredicateMessage(rule RelationRule, predicate RelationPredicate, ac
 
 func requiredWhenID(targetType string, conditionType string) string {
 	return "required_when:" + targetType + ":when:" + conditionType
+}
+
+func requiredWhenCorrelationID(targetType string, conditionType string) string {
+	return requiredWhenID(targetType, conditionType) + ":correlation"
 }
 
 func dataMap(data any) map[string]any {

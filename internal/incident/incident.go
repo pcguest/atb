@@ -43,17 +43,22 @@ type CaptureScope struct {
 
 // Report is a session-scoped incident report over a single bundle.
 type Report struct {
-	BundlePath         string                       `json:"bundle_path"`
-	SessionID          string                       `json:"session_id"`
-	Found              bool                         `json:"found"`
-	IntegrityValid     bool                         `json:"integrity_valid"`
-	ChainHeadHash      string                       `json:"chain_head_hash"`
-	Signatures         []verify.SignatureProvenance `json:"signatures,omitempty"`
-	CaptureScope       *CaptureScope                `json:"capture_scope,omitempty"`
-	Session            *sessionindex.SessionEntry   `json:"session,omitempty"`
-	Findings           []Finding                    `json:"findings,omitempty"`
-	ReviewerIdentities []identityevidence.Evidence  `json:"reviewer_identities,omitempty"`
-	Events             []EventRow                   `json:"events"`
+	BundlePath           string                       `json:"bundle_path"`
+	SessionID            string                       `json:"session_id"`
+	Found                bool                         `json:"found"`
+	IntegrityValid       bool                         `json:"integrity_valid"`
+	ChainHeadHash        string                       `json:"chain_head_hash"`
+	Signatures           []verify.SignatureProvenance `json:"signatures,omitempty"`
+	SignaturesTotal      int                          `json:"signatures_total"`
+	SignaturesValid      int                          `json:"signatures_valid"`
+	AllSignaturesValid   bool                         `json:"all_signatures_valid"`
+	LatestSignatureValid bool                         `json:"latest_signature_valid"`
+	FailedSignatureSeqs  []int                        `json:"failed_signature_sequences,omitempty"`
+	CaptureScope         *CaptureScope                `json:"capture_scope,omitempty"`
+	Session              *sessionindex.SessionEntry   `json:"session,omitempty"`
+	Findings             []Finding                    `json:"findings,omitempty"`
+	ReviewerIdentities   []identityevidence.Evidence  `json:"reviewer_identities,omitempty"`
+	Events               []EventRow                   `json:"events"`
 }
 
 // Build loads bundlePath, verifies its integrity, and assembles the report for
@@ -88,6 +93,7 @@ func Build(ctx context.Context, bundlePath, sessionID string) (Report, error) {
 	}); evalErr == nil && report != nil {
 		rep.IntegrityValid = report.Integrity.ChainValid
 		rep.Signatures = report.Signatures
+		rep.SignaturesTotal, rep.SignaturesValid, rep.AllSignaturesValid, rep.LatestSignatureValid, rep.FailedSignatureSeqs = aggregateSignatures(report.Signatures)
 	} else {
 		rep.IntegrityValid = b.Verify() == nil
 	}
@@ -445,17 +451,37 @@ func intField(data map[string]any, key string) (int, bool) {
 
 // signatureSummary renders the bundle's signing provenance for the report
 // header. An unsigned bundle is itself a chain-of-custody finding, so it is
-// stated plainly rather than omitted.
+// stated plainly rather than omitted. A mixed bundle is never described as
+// simply valid: the summary states the valid count, all-valid result, latest
+// result and failed sequences.
 func signatureSummary(sigs []verify.SignatureProvenance) string {
 	if len(sigs) == 0 {
 		return "none (unsigned bundle)"
 	}
+	total, validCount, allValid, latestValid, failedSeqs := aggregateSignatures(sigs)
 	latest := sigs[len(sigs)-1]
-	verdict := "INVALID"
-	if latest.Valid {
-		verdict = "valid"
+
+	parts := []string{}
+	if total == 1 {
+		if latest.Valid {
+			parts = append(parts, "valid")
+		} else {
+			parts = append(parts, "INVALID")
+		}
+	} else {
+		invalidCount := total - validCount
+		parts = append(parts, fmt.Sprintf("%d signatures; %d valid, %d invalid", total, validCount, invalidCount))
+		parts = append(parts, fmt.Sprintf("all valid: %s", yesNoText(allValid)))
+		if latestValid {
+			parts = append(parts, "latest: valid")
+		} else {
+			parts = append(parts, "latest: INVALID")
+		}
+		if len(failedSeqs) > 0 {
+			parts = append(parts, "failed sequences: "+joinSeqs(failedSeqs))
+		}
 	}
-	parts := []string{verdict}
+
 	if latest.PubKey != "" {
 		parts = append(parts, "pubkey "+shortHash(latest.PubKey))
 	}
@@ -466,13 +492,35 @@ func signatureSummary(sigs []verify.SignatureProvenance) string {
 		parts = append(parts, "backend "+latest.Backend)
 	}
 	summary := strings.Join(parts, ", ")
-	if len(sigs) > 1 {
-		summary = fmt.Sprintf("%d signatures; latest: %s", len(sigs), summary)
-	}
 	if !latest.Valid && latest.Error != "" {
 		summary += " (" + latest.Error + ")"
 	}
 	return summary
+}
+
+func aggregateSignatures(sigs []verify.SignatureProvenance) (total int, valid int, allValid bool, latestValid bool, failedSeqs []int) {
+	total = len(sigs)
+	if total == 0 {
+		return 0, 0, false, false, nil
+	}
+	allValid = true
+	for _, sig := range sigs {
+		if sig.Valid {
+			valid++
+			continue
+		}
+		allValid = false
+		failedSeqs = append(failedSeqs, sig.Sequence)
+	}
+	latestValid = sigs[total-1].Valid
+	return total, valid, allValid, latestValid, failedSeqs
+}
+
+func yesNoText(value bool) string {
+	if value {
+		return "yes"
+	}
+	return "no"
 }
 
 func actorLabel(a sessionindex.ActorSummary) string {

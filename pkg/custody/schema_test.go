@@ -8,7 +8,7 @@ import (
 	"github.com/pcguest/atb/v2/pkg/custody"
 )
 
-const wantVerifyReportSchemaSHA256 = "454d769167b27525e5bc79bd76e3621bf0ce4872f7d54af4cccaaa999d1cd9e5"
+const wantVerifyReportSchemaSHA256 = "181227d02496ea07993d59815ec10de8de75243182b9b53f16f46c3bf7d4f588"
 
 func TestVerifyReportSchemaFrozen(t *testing.T) {
 	raw := custody.VerifyReportSchemaJSON()

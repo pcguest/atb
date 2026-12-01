@@ -218,15 +218,20 @@ func (s *APIServer) handleInvestigationTrust(w http.ResponseWriter, r *http.Requ
 		proofStatement = "ATB cannot establish the integrity or order of records in the presented bundle because verification failed."
 	}
 	anchorStatus, anchorPresent := anchorSummary(s)
+	allSignaturesValid, latestSignatureValid, signaturesTotal, signaturesValid := signatureAggregate(s)
 	response := InvestigationTrustResponse{
-		ProofStatement:   proofStatement,
-		IntegrityValid:   integrityValid,
-		Canonicalisation: "rfc8785",
-		SignatureStatus:  signatureStatus(s),
-		AnchorStatus:     anchorStatus,
-		AnchorPresent:    anchorPresent,
-		CustodyState:     custodyState(s),
-		Limitations:      append([]string{}, trustLimitations...),
+		ProofStatement:       proofStatement,
+		IntegrityValid:       integrityValid,
+		Canonicalisation:     "rfc8785",
+		SignatureStatus:      signatureStatus(s),
+		SignaturesTotal:      signaturesTotal,
+		SignaturesValid:      signaturesValid,
+		AllSignaturesValid:   allSignaturesValid,
+		LatestSignatureValid: latestSignatureValid,
+		AnchorStatus:         anchorStatus,
+		AnchorPresent:        anchorPresent,
+		CustodyState:         custodyState(s),
+		Limitations:          append([]string{}, trustLimitations...),
 	}
 	if s.profileReport != nil {
 		response.ProfileID = s.profileReport.ProfileID
@@ -469,13 +474,35 @@ func anchorSummary(s *APIServer) (string, bool) {
 }
 
 func signatureStatus(s *APIServer) string {
+	allValid, latestValid, _, _ := signatureAggregate(s)
 	if s.verifierReport == nil || len(s.verifierReport.Signatures) == 0 {
 		return "absent"
 	}
-	if s.verifierReport.Signatures[len(s.verifierReport.Signatures)-1].Valid {
+	switch {
+	case allValid:
 		return "verified"
+	case latestValid:
+		return "partial"
+	default:
+		return "failed"
 	}
-	return "failed"
+}
+
+func signatureAggregate(s *APIServer) (allValid bool, latestValid bool, total int, valid int) {
+	if s.verifierReport == nil || len(s.verifierReport.Signatures) == 0 {
+		return false, false, 0, 0
+	}
+	total = len(s.verifierReport.Signatures)
+	allValid = true
+	for _, signature := range s.verifierReport.Signatures {
+		if signature.Valid {
+			valid++
+			continue
+		}
+		allValid = false
+	}
+	latestValid = s.verifierReport.Signatures[total-1].Valid
+	return allValid, latestValid, total, valid
 }
 
 func custodyState(_ *APIServer) string {
