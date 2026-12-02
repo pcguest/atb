@@ -1,4 +1,4 @@
-.PHONY: check-versions hygiene-quick hygiene-full profile-fixtures goldens demo-incident notices check-notices check-generated test-go coverage-check test-embed test-e2e test-all test-performance test-integration quality-evidence gate-gold-release deps-update deps-update-npm deps-audit-go deps-audit-npm deps-audit-python deps-fix-npm deps-audit bootstrap-scanners govuln-scan security-scan install-hooks install-noembed fuzz test-golden test-release-protection build
+.PHONY: check-versions hygiene-quick hygiene-full profile-fixtures goldens demo-incident notices check-notices check-generated test-go coverage-check test-embed test-e2e test-all test-performance test-integration quality-evidence gate-gold-release deps-update deps-update-npm deps-audit-go deps-audit-npm deps-audit-python deps-fix-npm deps-audit bootstrap-scanners govuln-scan security-scan install-hooks install-noembed fuzz test-golden test-release-protection rehearse-release-signing build
 
 build:
 	@echo "🔗 Building embedded ATB CLI..."
@@ -17,6 +17,10 @@ test-release-protection:
 	@echo "🛡️ Running release-environment protection fixtures..."
 	@bash scripts/test-verify-release-environment.sh
 	@echo "✅ Release-environment protection fixtures passed"
+
+rehearse-release-signing:
+	@echo "🔐 Rehearsing offline release manifest signing..."
+	@bash scripts/rehearse-release-manifest.sh
 
 GOTOOLCHAIN ?= go1.26.11
 GOMODCACHE ?= $(CURDIR)/.gomodcache
@@ -84,6 +88,7 @@ test-go: profile-fixtures
 hygiene-quick: check-generated check-versions check-notices
 	@echo "🧹 Running quick hygiene gate..."
 	@$(MAKE) test-release-protection
+	@$(MAKE) rehearse-release-signing
 	@unformatted="$$(for file in $$(git ls-files -co --exclude-standard '*.go'); do test ! -f "$$file" || gofmt -l "$$file"; done)"; \
 		test -z "$$unformatted" || { printf '❌ Go files require gofmt:\n%s\n' "$$unformatted"; exit 1; }
 	@test -x "$(STATICCHECK)" || { echo "❌ staticcheck $(STATICCHECK_VERSION) is required; run make bootstrap-scanners"; exit 1; }

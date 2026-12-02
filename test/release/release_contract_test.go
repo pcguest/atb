@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 package release_test
 
 import (
@@ -9,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	atbrelease "github.com/pcguest/atb/v2/internal/release"
 )
 
 func repositoryRoot(t *testing.T) string {
@@ -905,6 +908,286 @@ func TestReleaseNpmPublishingUsesOIDCWithoutToken(t *testing.T) {
 	} {
 		if strings.Contains(readRepositoryFile(t, name), "NPM_TOKEN") {
 			t.Errorf("%s still documents an NPM token secret", name)
+		}
+	}
+}
+
+func workflowInputSection(t *testing.T, workflow, input string) string {
+	t.Helper()
+	startMarker := "\n      " + input + ":"
+	start := strings.Index(workflow, startMarker)
+	if start < 0 {
+		t.Fatalf("workflow input %s not found", input)
+	}
+	rest := workflow[start+len(startMarker):]
+	end := nextSixSpaceKey(rest)
+	if end < 0 {
+		end = len(rest)
+	}
+	return rest[:end]
+}
+
+// nextSixSpaceKey returns the offset of the next line that starts with exactly
+// six spaces and a key, skipping deeper-indented fields.
+func nextSixSpaceKey(rest string) int {
+	offset := 0
+	for {
+		idx := strings.Index(rest[offset:], "\n      ")
+		if idx < 0 {
+			return -1
+		}
+		idx += offset
+		after := idx + len("\n      ")
+		if after >= len(rest) || rest[after] != ' ' {
+			return idx
+		}
+		offset = after
+	}
+}
+
+func workflowStepSection(t *testing.T, workflow, jobSection, stepName string) string {
+	t.Helper()
+	marker := "name: " + stepName
+	// Split on the step separator so keys written before `name:` (such as `if:`
+	// or `continue-on-error:`) stay with the step they belong to.
+	for _, section := range strings.Split(jobSection, "\n      - ") {
+		if strings.Contains(section, marker) {
+			return section
+		}
+	}
+	t.Fatalf("%s step %q not found", workflow, stepName)
+	return ""
+}
+
+func TestReleasePublishRequiresSignedManifestBeforeFirstExternalWrite(t *testing.T) {
+	release := readRepositoryFile(t, ".github/workflows/release.yml")
+	publishJob := workflowJobSection(t, release, "publish")
+
+	verifyStep := workflowStepSection(t, "release.yml", publishJob, "Verify signed release manifest before publication")
+	for _, required := range []string{
+		"atb-release verify",
+		"--require-all-artefacts",
+		"--version",
+		"--commit",
+		"--signature",
+	} {
+		if !strings.Contains(verifyStep, required) {
+			t.Errorf("signed manifest verification does not require %q", required)
+		}
+	}
+	if strings.Contains(verifyStep, "if:") {
+		t.Error("signed manifest verification is conditional")
+	}
+	if strings.Contains(verifyStep, "continue-on-error") {
+		t.Error("signed manifest verification can continue on error")
+	}
+	if !strings.Contains(verifyStep, "artifacts/npm/*") {
+		t.Error("signed manifest verification does not cover the full npm artifact directory")
+	}
+	if strings.Contains(verifyStep, "artifacts/npm/*.tgz") {
+		t.Error("signed manifest verification only checks npm tarballs")
+	}
+	if strings.Contains(publishJob, "continue-on-error") {
+		t.Error("release publish job contains a continue-on-error path")
+	}
+	if !strings.Contains(publishJob, "persist-credentials: false") {
+		t.Error("release publish job persists checkout credentials")
+	}
+
+	verified := strings.Index(publishJob, "Verify signed release manifest before publication")
+	firstWrite := strings.Index(publishJob, "Create draft GitHub Release")
+	if verified < 0 || firstWrite < 0 || verified > firstWrite {
+		t.Error("signed manifest verification does not run before the first external write")
+	}
+	for _, asset := range []string{
+		"artifacts/manifest/release-manifest.json",
+		"artifacts/manifest/release-manifest.sig",
+	} {
+		if !strings.Contains(publishJob, asset) {
+			t.Errorf("draft GitHub Release does not attach %q", asset)
+		}
+	}
+
+	for _, marker := range []string{
+		"/jobs",
+		`ok("Validate Release Inputs (Layers A/B/D)")`,
+		`ok("Build Release Artifacts (Layers A/B/D)")`,
+		`ok("Verify Release Artifacts (Layers A/B/D)")`,
+		`ok("Gold Release Gate (Layer C)")`,
+		"atb-release-bundle-build-${SOURCE_RUN}",
+		"steps.manifest-source.outputs.source_run",
+	} {
+		if !strings.Contains(publishJob, marker) {
+			t.Errorf("release publish job does not enforce %q", marker)
+		}
+	}
+	if !strings.Contains(publishJob, "SOURCE_BRANCH") {
+		t.Error("release publish job does not check the source run branch")
+	}
+	if !strings.Contains(publishJob, `"${SOURCE_BRANCH}" != "${GITHUB_REF_NAME}"`) {
+		t.Error("release publish job does not compare the source run branch to the release tag")
+	}
+	if strings.Contains(publishJob, `jq -r '.ref'`) {
+		t.Error("release publish job asserts an unreliable workflow-run ref field")
+	}
+	if strings.Contains(release, "release/"+"signatures/") {
+		t.Error("release workflow still supports a committed signature fallback")
+	}
+	sourceStep := workflowStepSection(t, "release.yml", publishJob, "Resolve signed manifest source run")
+	for _, required := range []string{
+		"GITHUB_EVENT_NAME",
+		"workflow_dispatch",
+		`[ -z "${RELEASE_RUN_ID}" ]`,
+	} {
+		if !strings.Contains(sourceStep, required) {
+			t.Errorf("release manifest source resolution does not enforce %q", required)
+		}
+	}
+	if strings.Contains(publishJob, `CONCLUSION" != "success"`) {
+		t.Error("release publish job still requires the source run's overall conclusion to be success")
+	}
+	buildJob := workflowJobSection(t, release, "build", "verify")
+	manifestStep := workflowStepSection(t, "release.yml", buildJob, "Generate unsigned release manifest")
+	if !strings.Contains(manifestStep, `"${glob_count}" -eq 0`) {
+		t.Error("manifest generation does not guard on the artefact count")
+	}
+	if strings.Contains(manifestStep, `"${#glob_count}" -eq 0`) {
+		t.Error("manifest generation guards on the string length of the artefact count")
+	}
+}
+
+func TestDockerPublishRequiresSignedManifestBeforeRegistryWrite(t *testing.T) {
+	docker := readRepositoryFile(t, ".github/workflows/docker-publish.yml")
+	publishJob := workflowJobSection(t, docker, "publish")
+
+	verifyStep := workflowStepSection(t, "docker-publish.yml", publishJob, "Download and verify the signed release manifest")
+	for _, required := range []string{"atb-release verify", "--require-all-artefacts"} {
+		if !strings.Contains(verifyStep, required) {
+			t.Errorf("Docker signed manifest verification does not require %q", required)
+		}
+	}
+	if !strings.Contains(verifyStep, "artifacts/npm/*") {
+		t.Error("Docker signed manifest verification does not cover the full npm artifact directory")
+	}
+	if strings.Contains(verifyStep, "artifacts/npm/*.tgz") {
+		t.Error("Docker signed manifest verification only checks npm tarballs")
+	}
+	assertOrderedSteps(t, "docker-publish.yml", publishJob,
+		"Verify release environment protection",
+		"Download and verify the signed release manifest",
+		"Log in to Docker Hub",
+		"Build and push unique staging image",
+	)
+	if !strings.Contains(publishJob, "actions: read") {
+		t.Error("Docker publish job does not request actions: read for cross-run downloads")
+	}
+	if !strings.Contains(publishJob, "persist-credentials: false") {
+		t.Error("Docker publish job persists checkout credentials")
+	}
+	for _, input := range []string{"release_run_id", "manifest_signature"} {
+		block := workflowInputSection(t, docker, input)
+		if !strings.Contains(block, "required: true") {
+			t.Errorf("workflow input %s is not required", input)
+		}
+		if !strings.Contains(block, "type: string") {
+			t.Errorf("workflow input %s is not a string", input)
+		}
+	}
+
+	for _, marker := range []string{
+		"/jobs",
+		`ok("Validate Release Inputs (Layers A/B/D)")`,
+		`ok("Build Release Artifacts (Layers A/B/D)")`,
+		`ok("Verify Release Artifacts (Layers A/B/D)")`,
+		`ok("Gold Release Gate (Layer C)")`,
+	} {
+		if !strings.Contains(publishJob, marker) {
+			t.Errorf("Docker publish job does not enforce %q", marker)
+		}
+	}
+	if !strings.Contains(publishJob, "SOURCE_BRANCH") {
+		t.Error("Docker publish job does not check the source run branch")
+	}
+	if !strings.Contains(publishJob, `"${SOURCE_BRANCH}" != "${TAG}"`) {
+		t.Error("Docker publish job does not compare the source run branch to the release tag")
+	}
+	if strings.Contains(publishJob, `jq -r '.ref'`) {
+		t.Error("Docker publish job asserts an unreliable workflow-run ref field")
+	}
+	if strings.Contains(docker, "release/"+"signatures/") {
+		t.Error("docker workflow still supports a committed signature fallback")
+	}
+	if strings.Contains(publishJob, `CONCLUSION" != "success"`) {
+		t.Error("Docker publish job still requires the source run's overall conclusion to be success")
+	}
+}
+
+func TestReleaseSignersPinFounderKeyFingerprint(t *testing.T) {
+	signers, err := atbrelease.ParseSigners([]byte(readRepositoryFile(t, "release/signers.json")))
+	if err != nil {
+		t.Fatalf("parse release signers: %v", err)
+	}
+	if len(signers.Signers) != 1 {
+		t.Fatalf("release signers has %d entries, want 1", len(signers.Signers))
+	}
+	entry := signers.Signers[0]
+	if entry.KeyID != "atb-release-2026" {
+		t.Errorf("signer key_id = %q, want atb-release-2026", entry.KeyID)
+	}
+	const fingerprint = "46f098a593e93b887f03551e39f5c5e1fafd058b1924d75afb1ebd05a5ab2b9f"
+	if entry.DERSHA256 != fingerprint {
+		t.Errorf("signer fingerprint = %q, want %q", entry.DERSHA256, fingerprint)
+	}
+	if _, err := entry.PublicKey(); err != nil {
+		t.Errorf("signer public key does not validate: %v", err)
+	}
+}
+
+func TestPublishingRemainsDisabledByTheReleaseGate(t *testing.T) {
+	release := readRepositoryFile(t, ".github/workflows/release.yml")
+	releaseGate := workflowJobSection(t, release, "release_gate", "build")
+	if !strings.Contains(releaseGate, `if [ "${RELEASE_GATE_ENABLED}" != "true" ]; then`) {
+		t.Error("release gate does not fail closed when RELEASE_GATE_ENABLED is not true")
+	}
+
+	publishJob := workflowJobSection(t, release, "publish")
+	if !strings.Contains(publishJob, "needs: [verify, gate-gold, release_gate]") {
+		t.Error("release publish job does not depend on the release gate")
+	}
+	if !strings.Contains(publishJob, "\n    environment: release\n") {
+		t.Error("release publish job does not use the release environment")
+	}
+	// A tag push must not enter the publish job at all: publication runs only
+	// on a manual dispatch against the tag, so the condition requires the
+	// dispatch event while keeping the tag and gate requirements.
+	if !strings.Contains(publishJob, "if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/') && needs.release_gate.result == 'success'") {
+		t.Error("release publish job condition does not require a workflow_dispatch on a stable tag")
+	}
+
+	docker := readRepositoryFile(t, ".github/workflows/docker-publish.yml")
+	onStart := strings.Index(docker, "\non:\n")
+	permissionsStart := strings.Index(docker, "\npermissions:\n")
+	if onStart < 0 || permissionsStart <= onStart {
+		t.Fatal("docker workflow trigger block boundaries not found")
+	}
+	triggerBlock := docker[onStart:permissionsStart]
+	for _, forbidden := range []string{"\n  push:", "tags:"} {
+		if strings.Contains(triggerBlock, forbidden) {
+			t.Errorf("docker workflow is reachable from a tag push (%q)", forbidden)
+		}
+	}
+
+	for name, content := range map[string]string{
+		"release.yml":        release,
+		"docker-publish.yml": docker,
+	} {
+		for _, assigned := range []string{
+			`RELEASE_GATE_ENABLED: "true"`,
+			"RELEASE_GATE_ENABLED: true",
+		} {
+			if strings.Contains(content, assigned) {
+				t.Errorf("%s assigns %s", name, assigned)
+			}
 		}
 	}
 }
