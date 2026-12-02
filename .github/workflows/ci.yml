@@ -320,3 +320,34 @@ jobs:
 
       - name: Run ACP control-plane gate
         run: go test -tags=integration ./internal/integration/... -run TestACPControlPlaneGate -v
+
+  # Sole-founder release governance: re-verify on every same-repository pull
+  # request targeting main that the protected `release` and `docker-release`
+  # environments still report the policy enforced by
+  # scripts/verify-release-environment.sh. Read-only drift detection only:
+  # no deployment environment, no release secrets, no publication steps, and
+  # no registry calls. Fork pull requests are skipped; their token cannot
+  # attest this repository's configuration.
+  verify-release-environments:
+    name: Release Environment Verification (read-only)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    steps:
+      # persist-credentials: false keeps the checkout from writing a token
+      # into the local git config; the only credential in play is the
+      # GH_TOKEN on the verification steps below.
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Verify release environment protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/verify-release-environment.sh release
+
+      - name: Verify docker-release environment protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/verify-release-environment.sh docker-release

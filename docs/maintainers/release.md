@@ -88,6 +88,18 @@ The workflows fail closed on checks that are visible in the repository:
   all fail the job. The `v*.*.*` tag pattern is only the environment's
   deployment restriction: `release.yml` separately enforces the stable
   `vMAJOR.MINOR.PATCH` version-tag format before publication.
+- `ci.yml` runs a read-only `Release Environment Verification` job on every
+  same-repository pull request targeting `main`. It checks out with
+  `persist-credentials: false` and runs
+  `scripts/verify-release-environment.sh release` and
+  `scripts/verify-release-environment.sh docker-release` with the job's
+  `GH_TOKEN` under `permissions: contents: read`. The job has no deployment
+  environment, publication steps, registry calls, or release secrets; fork
+  pull requests are skipped because their token cannot attest this
+  repository's configuration. A pass means GitHub currently reports the
+  sole-founder policy for both environments — configuration-drift detection
+  before merge, not evidence that this pull request or any release was
+  independently reviewed.
 - `docker-publish.yml` pushes only a unique staging tag
   (`staging-<version>-<run-id>-<run-attempt>`) first. It resolves the staging
   index digest and each `linux/amd64` and `linux/arm64` child manifest digest,

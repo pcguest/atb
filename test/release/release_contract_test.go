@@ -601,6 +601,46 @@ func TestReleaseContractsRequireCentralGateAndEnvironmentProtection(t *testing.T
 	}
 }
 
+func TestCIVerifiesReleaseEnvironmentsOnSameRepositoryPullRequests(t *testing.T) {
+	ci := readRepositoryFile(t, ".github/workflows/ci.yml")
+	job := workflowJobSection(t, ci, "verify-release-environments")
+
+	// The job is narrowly scoped: same-repository pull requests targeting
+	// main only, read-only token permissions, the pinned checkout without
+	// credential persistence, and both protected environments verified.
+	for _, required := range []string{
+		"if: github.event_name == 'pull_request'",
+		"github.event.pull_request.head.repo.full_name == github.repository",
+		"actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3",
+		"persist-credentials: false",
+		"permissions:",
+		"contents: read",
+		"GH_TOKEN: ${{ github.token }}",
+		"bash scripts/verify-release-environment.sh release",
+		"bash scripts/verify-release-environment.sh docker-release",
+	} {
+		if !strings.Contains(job, required) {
+			t.Errorf("pull-request release-environment verification does not enforce %q", required)
+		}
+	}
+
+	// Drift detection only: the job must not enter a deployment environment,
+	// publish, call a registry, or hold any release credential.
+	for _, forbidden := range []string{
+		"\n    environment:",
+		"secrets.",
+		"id-token: write",
+		"contents: write",
+		"docker buildx",
+		"npm publish",
+		"gh release",
+	} {
+		if strings.Contains(job, forbidden) {
+			t.Errorf("pull-request release-environment verification contains forbidden path or credential %q", forbidden)
+		}
+	}
+}
+
 func TestSecurityScanExcludesRepositoryBuildCaches(t *testing.T) {
 	makefile := readRepositoryFile(t, "Makefile")
 	start := strings.Index(makefile, "\nsecurity-scan:")
