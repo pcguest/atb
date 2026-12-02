@@ -7,8 +7,12 @@ on:
   # Resumption after a partial publication is manual. These dispatch-only
   # switches let an operator skip a registry only after separately verifying
   # that the exact version and artifact hashes already exist there. They default
-  # to false, so tag pushes and normal dispatches publish and check both
-  # registries unchanged. Do not use them to work around a version collision.
+  # to false, so both registries are checked and published on that dispatch.
+  # The publish job runs only on a manual dispatch against the tag: a tag push
+  # builds, verifies, and uploads the unsigned release-manifest.json, and its
+  # publish job is skipped. Only a dispatch with release_run_id and
+  # manifest_signature publishes. Do not use the skip inputs to work around a
+  # version collision.
   workflow_dispatch:
     inputs:
       skip_pypi:
@@ -21,6 +25,21 @@ on:
         required: false
         type: boolean
         default: false
+
+      # A tag push builds and uploads an unsigned release-manifest.json; its
+      # publish job is skipped. A manual dispatch that supplies both
+      # release_run_id and manifest_signature runs the publish job and
+      # publishes exactly the run that produced and verified that manifest.
+      release_run_id:
+        description: "Release run that built the artefacts and release-manifest.json"
+        required: false
+        type: string
+        default: ""
+      manifest_signature:
+        description: "Base64 detached Ed25519 signature over release-manifest.json"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -203,6 +222,9 @@ jobs:
         with:
           go-version: "1.26.11"
 
+      - name: Build atb-release verifier
+        run: go build -tags noembed -o /tmp/atb-release ./cmd/atb-release
+
       - name: Build atb binary for CI capture
         run: go build -tags noembed -o /tmp/atb ./cmd/atb
 
@@ -335,6 +357,45 @@ jobs:
           )
           PY
 
+      - name: Generate unsigned release manifest
+        id: release-manifest
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          # The manifest generator accepts only stable SemVer (vMAJOR.MINOR.PATCH).
+          # Prerelease tags (for example v2.0.0-rc1) also match the v*.*.* trigger,
+          # so skip manifest generation for them instead of failing the build job.
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::notice::Skipping release manifest generation for non-stable tag ${GITHUB_REF_NAME}."
+            echo "generated=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          mapfile -t npm_tarballs < <(find sdk/typescript -maxdepth 1 -name '*.tgz' -print)
+          if [ "${#npm_tarballs[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one npm package tarball in sdk/typescript; found ${#npm_tarballs[@]}."
+            exit 1
+          fi
+          glob_count=0
+          args=()
+          for path in dist/release/* sdk/python/dist/* dist/web/* dist/sbom/* dist/provenance/*; do
+            [ -f "$path" ] || continue
+            args+=(--artefact "$(basename "$path")=$path")
+            glob_count=$((glob_count + 1))
+          done
+          if [ "${glob_count}" -eq 0 ]; then
+            echo "::error::No release artefacts were found to bind in the release manifest."
+            exit 1
+          fi
+          args+=(--artefact "$(basename "${npm_tarballs[0]}")=${npm_tarballs[0]}")
+          /tmp/atb-release manifest \
+            --version "${GITHUB_REF_NAME#v}" \
+            --commit "${GITHUB_SHA}" \
+            --signers release/signers.json \
+            --key-id atb-release-2026 \
+            "${args[@]}" \
+            --output dist/release-manifest.json
+          echo "generated=true" >> "${GITHUB_OUTPUT}"
+
       - name: Upload CLI binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -370,6 +431,13 @@ jobs:
         with:
           name: release-provenance
           path: dist/provenance/*
+
+      - name: Upload release manifest
+        if: steps.release-manifest.outputs.generated == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-manifest
+          path: dist/release-manifest.json
 
       - name: Upload ATB release bundle checkpoint
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -570,7 +638,7 @@ jobs:
     name: Publish Verified Artifacts (Layer E)
     runs-on: ubuntu-latest
     needs: [verify, gate-gold, release_gate]
-    if: startsWith(github.ref, 'refs/tags/') && needs.release_gate.result == 'success'
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/') && needs.release_gate.result == 'success'
     environment: release
     # Publication lock for this ref. The workflow-level `release-<ref>` lock
     # still covers build/validation; this job-level `atb-release-<ref>` lock
@@ -580,6 +648,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
+      actions: read
       id-token: write
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -587,10 +656,12 @@ jobs:
           # Full history keeps the annotated tag ref available for the SHA
           # revalidation below.
           fetch-depth: 0
+          persist-credentials: false
 
-      # Fail before any credential is loaded if the checked-out commit or the
-      # tag ref does not resolve to the SHA this workflow run was started for.
-      # Validate the source before executing any other repository code from the
+      # Fail before any publication step or registry credential is used; the
+      # checkout token is not persisted. If the checked-out commit or the tag
+      # ref does not resolve to the SHA this workflow run was started for,
+      # publication stops before executing any other repository code from the
       # checkout.
       - name: Revalidate checked-out commit and tag before publication
         env:
@@ -619,52 +690,208 @@ jobs:
         with:
           go-version: "1.26.11"
 
+      - name: Build atb-release verifier
+        run: go build -tags noembed -o /tmp/atb-release ./cmd/atb-release
+
       - name: Build atb binary for CI capture
         run: go build -tags noembed -o /tmp/atb ./cmd/atb
 
       - name: Add atb to PATH
         run: echo "/tmp" >> "$GITHUB_PATH"
 
+      - name: Resolve signed manifest source run
+        id: manifest-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -z "${RELEASE_RUN_ID}" ]; then
+            echo "::error::A publish dispatch must set release_run_id to the tag's completed build run."
+            exit 1
+          fi
+          SOURCE_RUN="${RELEASE_RUN_ID:-${GITHUB_RUN_ID}}"
+          if [[ ! "${SOURCE_RUN}" =~ ^[0-9]+$ ]]; then
+            echo "::error::release_run_id must be numeric; got '${SOURCE_RUN}'."
+            exit 1
+          fi
+          if [ "${SOURCE_RUN}" != "${GITHUB_RUN_ID}" ]; then
+            RUN_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}")"
+            HEAD_SHA="$(jq -r '.head_sha' <<< "${RUN_JSON}")"
+            STATUS="$(jq -r '.status' <<< "${RUN_JSON}")"
+            EVENT="$(jq -r '.event' <<< "${RUN_JSON}")"
+            WORKFLOW_PATH="$(jq -r '.path' <<< "${RUN_JSON}")"
+            # `.ref` is not reliably exposed on a workflow run, so this checks the
+            # head branch instead. The release-manifest artifact is produced only
+            # by the tag build path; the tag/commit revalidation and the manifest
+            # signature bind the source, and this branch check is defence in depth.
+            SOURCE_BRANCH="$(jq -r '.head_branch // ""' <<< "${RUN_JSON}")"
+            if [ -n "${SOURCE_BRANCH}" ] && [ "${SOURCE_BRANCH}" != "${GITHUB_REF_NAME}" ]; then
+              echo "::error::Source run ${SOURCE_RUN} was triggered for '${SOURCE_BRANCH}', not tag '${GITHUB_REF_NAME}'."
+              exit 1
+            fi
+            if [ "${HEAD_SHA}" != "${GITHUB_SHA}" ]; then
+              echo "::error::Source run ${SOURCE_RUN} built ${HEAD_SHA}, not ${GITHUB_SHA}."
+              exit 1
+            fi
+            if [ "${STATUS}" != "completed" ]; then
+              echo "::error::Source run ${SOURCE_RUN} must be a completed build run whose validate, build, verify, and gold-gate jobs succeeded; got status=${STATUS}."
+              exit 1
+            fi
+            if [ "${EVENT}" != "push" ]; then
+              echo "::error::Source run ${SOURCE_RUN} must be a tag push run; got event=${EVENT}."
+              exit 1
+            fi
+            if [ "${WORKFLOW_PATH}" != ".github/workflows/release.yml" ]; then
+              echo "::error::Source run ${SOURCE_RUN} was produced by ${WORKFLOW_PATH}, not .github/workflows/release.yml."
+              exit 1
+            fi
+            JOBS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}/jobs")"
+            if ! jq -e '
+              def ok($p): any(.jobs[]; ((.name == $p) and (.conclusion == "success")));
+              ok("Validate Release Inputs (Layers A/B/D)")
+              and ok("Build Release Artifacts (Layers A/B/D)")
+              and ok("Verify Release Artifacts (Layers A/B/D)")
+              and ok("Gold Release Gate (Layer C)")
+            ' <<< "${JOBS_JSON}" >/dev/null; then
+              echo "::error::Source run ${SOURCE_RUN} must be a completed build run whose validate, build, verify, and gold-gate jobs succeeded."
+              exit 1
+            fi
+            echo "Using release artefacts from run ${SOURCE_RUN}."
+          fi
+          echo "source_run=${SOURCE_RUN}" >> "${GITHUB_OUTPUT}"
+
       - name: Download ATB release bundle checkpoint
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.manifest-source.outputs.source_run == github.run_id
         with:
           name: atb-release-bundle-build-${{ github.run_id }}
           path: ${{ runner.temp }}/atb-release-capture
 
+      # The dispatching run does not build the artefacts; download the exact
+      # source run's evidence bundle, not the dispatching run's.
+      - name: Download ATB release bundle from the source run
+        if: steps.manifest-source.outputs.source_run != github.run_id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ steps.manifest-source.outputs.source_run }}
+        run: |
+          set -euo pipefail
+          gh run download "${SOURCE_RUN}" -n "atb-release-bundle-build-${SOURCE_RUN}" -D "${{ runner.temp }}/atb-release-capture"
+
       - name: Set ATB release bundle path
         run: |
-          BUNDLE_PATH="${{ runner.temp }}/atb-release-capture/atb-release-${{ github.run_id }}.atb"
+          BUNDLE_PATH="${{ runner.temp }}/atb-release-capture/atb-release-${{ steps.manifest-source.outputs.source_run }}.atb"
           echo "ATB_CI_BUNDLE_PATH=$BUNDLE_PATH" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.manifest-source.outputs.source_run == github.run_id
         with:
           name: cli-binaries
           path: artifacts/cli
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.manifest-source.outputs.source_run == github.run_id
         with:
           name: python-dist
           path: artifacts/python
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.manifest-source.outputs.source_run == github.run_id
         with:
           name: npm-package
           path: artifacts/npm
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.manifest-source.outputs.source_run == github.run_id
         with:
           name: web-export
           path: artifacts/web
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.manifest-source.outputs.source_run == github.run_id
         with:
           name: release-sbom
           path: artifacts/sbom
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.manifest-source.outputs.source_run == github.run_id
         with:
           name: release-provenance
           path: artifacts/provenance
+
+      - name: Download release manifest
+        if: steps.manifest-source.outputs.source_run == github.run_id
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-manifest
+          path: artifacts/manifest
+
+      - name: Download release artefacts from the source run
+        if: steps.manifest-source.outputs.source_run != github.run_id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ steps.manifest-source.outputs.source_run }}
+        run: |
+          set -euo pipefail
+          while IFS=: read -r name dir; do
+            [ -n "${name}" ] || continue
+            mkdir -p "${dir}"
+            gh run download "${SOURCE_RUN}" -n "${name}" -D "${dir}"
+          done <<'ARTEFACTS'
+          cli-binaries:artifacts/cli
+          python-dist:artifacts/python
+          npm-package:artifacts/npm
+          web-export:artifacts/web
+          release-sbom:artifacts/sbom
+          release-provenance:artifacts/provenance
+          release-manifest:artifacts/manifest
+          ARTEFACTS
+
+      # The publish job runs only on a signed dispatch: without a detached
+      # signature over the exact release-manifest.json bytes, publication
+      # cannot continue. A dispatch with release_run_id + manifest_signature
+      # publishes the exact verified run.
+      - name: Require detached release manifest signature
+        env:
+          MANIFEST_SIGNATURE: ${{ inputs.manifest_signature }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/manifest
+          if [ -n "${MANIFEST_SIGNATURE}" ]; then
+            printf '%s' "${MANIFEST_SIGNATURE}" | tr -d '[:space:]' | base64 -d > artifacts/manifest/release-manifest.sig
+          else
+            echo "::error::No detached manifest signature. Publication runs only on a dispatch: dispatch this workflow with release_run_id set to the tag's completed build run whose validate, build, verify, and gold-gate jobs succeeded, and manifest_signature set to the base64 Ed25519 signature over release-manifest.json."
+            exit 1
+          fi
+          signature_bytes="$(wc -c < artifacts/manifest/release-manifest.sig | tr -d '[:space:]')"
+          if [ "${signature_bytes}" != "64" ]; then
+            echo "::error::artifacts/manifest/release-manifest.sig must be exactly 64 bytes; got ${signature_bytes}."
+            exit 1
+          fi
+
+      - name: Verify signed release manifest before publication
+        run: |
+          set -euo pipefail
+          args=(
+            --manifest artifacts/manifest/release-manifest.json
+            --signature artifacts/manifest/release-manifest.sig
+            --signers release/signers.json
+            --version "${GITHUB_REF_NAME#v}"
+            --commit "${GITHUB_SHA}"
+            --require-all-artefacts
+          )
+          artefacts=0
+          for path in artifacts/cli/* artifacts/python/* artifacts/npm/* artifacts/web/* artifacts/sbom/* artifacts/provenance/*; do
+            [ -f "$path" ] || continue
+            args+=(--artefact "$(basename "$path")=$path")
+            artefacts=$((artefacts + 1))
+          done
+          if [ "${artefacts}" -eq 0 ]; then
+            echo "::error::No release artefacts were downloaded to verify against the signed manifest."
+            exit 1
+          fi
+          /tmp/atb-release verify "${args[@]}"
 
       - name: Snapshot release state
         run: atb snapshot "release-${{ github.ref_name }}" --bundle "$ATB_CI_BUNDLE_PATH"
@@ -745,6 +972,8 @@ jobs:
             artifacts/web/*
             artifacts/sbom/*
             artifacts/provenance/*
+            artifacts/manifest/release-manifest.json
+            artifacts/manifest/release-manifest.sig
 
       - name: Publish Python package (OIDC)
         if: ${{ !inputs.skip_pypi }}
@@ -754,7 +983,8 @@ jobs:
           attestations: true
 
       # Resumption is manual. skip_pypi/skip_npm are workflow_dispatch booleans
-      # that default to false, so tag pushes and normal dispatches are unchanged.
+      # that default to false, so every publish dispatch checks and stages both
+      # registries.
       # No registry-url/scope here: those would create a token-auth .npmrc, and
       # npm publication uses GitHub OIDC trusted publishing instead.
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0

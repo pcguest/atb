@@ -5,16 +5,21 @@
 | `ci.yml` | Cross-platform build, tests, SDK parity, version/support checks, docs, smoke gates, and read-only verification of the protected `release` and `docker-release` environments on same-repository pull requests to `main` |
 | `security.yml` | History, source, dependency, filesystem, and image security scans |
 | `codeql.yml` | GitHub CodeQL analysis |
-| `release.yml` | Validate, build, verify, gate, and publish non-Docker release artefacts |
+| `release.yml` | Validate, build, verify, gate, and publish non-Docker release artefacts behind the signed-manifest gate |
 | `docker-publish.yml` | Build multi-architecture images without credentials; publish only in the protected `docker-release` environment |
 | `ops.yml` | Weekly registry health and lightweight repository triage |
 
 The repository-local composite action under `.github/actions/go-module`
 exposes the checkout as a local Go module to downstream integration jobs.
 
-A tag push triggers `release.yml` only. `docker-publish.yml` has no tag trigger;
-it publishes only when dispatched manually with `confirm=PUBLISH`, a stable
-SemVer tag, and that tag's commit SHA.
+A tag push triggers `release.yml` only. A tag push builds and verifies the
+artefacts and uploads the unsigned release manifest; the publish job is
+skipped. Publication requires a manual dispatch of `release.yml` with the
+completed build `release_run_id` and the
+`manifest_signature`. `docker-publish.yml` has no tag trigger; it publishes only
+when dispatched manually with the same `release_run_id` and
+`manifest_signature`, plus `confirm=PUBLISH`, a stable SemVer tag, and that
+tag's commit SHA.
 
 Every same-repository pull request to `main` also runs a read-only
 `Release Environment Verification` job in `ci.yml`. It checks out with

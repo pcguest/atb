@@ -124,6 +124,11 @@ jobs:
           npx --yes --package=markdown-link-check -- bash -c \
             'find README.md docs -type f -name "*.md" -not -path "docs/releases/*" -exec markdown-link-check --quiet --config .markdown-link-check.json {} \;'
 
+      - name: Rehearse offline release-manifest signing
+        if: runner.os == 'Linux'
+        shell: bash
+        run: make rehearse-release-signing
+
       - name: Installed binary smoke gate
         run: go test -v -run TestInstalledBinarySmokeFlow ./cmd/atb
 
