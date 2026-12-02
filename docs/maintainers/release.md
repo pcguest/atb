@@ -42,9 +42,10 @@ npm CLI or UI. This workflow never publishes the package publicly on its own.
 First-time package registration remains a separate, founder-authorised
 operation; this workflow does not publish a placeholder.
 
-Residual risk: a repository writer can edit this workflow. Environment required
-reviewers and tag protection are the controls for a publication run; the OIDC
-exchange only grants a short-lived credential to the approved run.
+Residual risk: a repository writer can edit this workflow. Environment reviewer
+restrictions, deployment restrictions, and tag protection are the controls for
+a publication run; the OIDC exchange only grants a short-lived credential to
+the approved run.
 
 Optional S3 WORM automation uses `ATB_WORM_S3_ACCESS_KEY_ID` and
 `ATB_WORM_S3_SECRET_ACCESS_KEY`, scoped to the minimum required object-write
@@ -58,9 +59,12 @@ cannot publish until all of the following repository settings exist:
 
 - Repository variable `RELEASE_GATE_ENABLED` set to `true`.
 - A protected `release` environment, used by the `Release` workflow's publish
-  job, with required reviewers.
+  job, with `pcguest` as the sole required reviewer, founder self-review
+  permitted, administrative bypass disabled, and a single custom deployment
+  tag restriction `tag:v*.*.*`.
 - A protected `docker-release` environment, used by the `Docker Publish`
-  workflow's publish job, with required reviewers.
+  workflow's publish job, with the same sole-founder reviewer policy and a
+  single custom deployment branch restriction `branch:main`.
 
 ### Source-enforced checks
 
@@ -72,11 +76,30 @@ The workflows fail closed on checks that are visible in the repository:
   (`scripts/verify-release-environment.sh <environment>`), so code from the
   checkout is not executed until the checked-out commit and tag are confirmed
   to resolve to the expected SHA. The environment check reads the environment
-  from the GitHub API using the job's `GH_TOKEN` and exits non-zero unless the
-  response contains a `required_reviewers` protection rule with at least one
-  reviewer and `prevent_self_review == true`. API errors, malformed JSON, a
-  missing rule, zero reviewers, and a missing or false `prevent_self_review`
-  all fail the job.
+  and its deployment branch policies from the GitHub API using the job's
+  `GH_TOKEN`. It exits non-zero unless there is exactly one
+  `required_reviewers` rule naming `pcguest` as the sole reviewer, with
+  `prevent_self_review` explicitly `false` and `can_admins_bypass` explicitly
+  `false`. The `release` environment must have exactly one custom deployment
+  tag restriction, `tag:v*.*.*`; `docker-release` must have exactly one custom
+  deployment branch restriction, `branch:main`. API errors, malformed JSON, a
+  missing or duplicate rule, a different reviewer, a missing or wrong flag,
+  extra or wrong deployment restrictions, and a mismatched environment name
+  all fail the job. The `v*.*.*` tag pattern is only the environment's
+  deployment restriction: `release.yml` separately enforces the stable
+  `vMAJOR.MINOR.PATCH` version-tag format before publication.
+- `ci.yml` runs a read-only `Release Environment Verification` job on every
+  same-repository pull request targeting `main`. It checks out with
+  `persist-credentials: false` and runs
+  `scripts/verify-release-environment.sh release` and
+  `scripts/verify-release-environment.sh docker-release` with the job's
+  `GH_TOKEN` under `permissions: contents: read`. The job has no deployment
+  environment, publication steps, registry calls, or release secrets; fork
+  pull requests are skipped because their token cannot attest this
+  repository's configuration. A pass means GitHub currently reports the
+  sole-founder policy for both environments — configuration-drift detection
+  before merge, not evidence that this pull request or any release was
+  independently reviewed.
 - `docker-publish.yml` pushes only a unique staging tag
   (`staging-<version>-<run-id>-<run-attempt>`) first. It resolves the staging
   index digest and each `linux/amd64` and `linux/arm64` child manifest digest,
@@ -91,10 +114,13 @@ The workflows fail closed on checks that are visible in the repository:
 
 GitHub, not this repository, administers the actual protection settings:
 
-- The reviewer identities and count, and the `prevent_self_review` setting, are
-  configured by repository administrators on each environment. The API check
-  can confirm the configuration that GitHub reports for this run; it cannot
-  prove who reviews the run or that the reviewer is independent.
+- The reviewer identity and count, the `prevent_self_review` and
+  `can_admins_bypass` settings, and the deployment restrictions are configured
+  by repository administrators on each environment. The policy is deliberately
+  `pcguest` as the sole reviewer, with founder self-review permitted and
+  administrative bypass disabled; this is an operator control, not independent
+  review. The API check can confirm the configuration that GitHub reports for
+  this run; it cannot prove who authored or reviewed the release.
 - Branch protection, tag protection, deployment branch policies, environment
   secrets, and organisation policies are also provider-side. They are not
   encoded in these workflows.
@@ -102,27 +128,33 @@ GitHub, not this repository, administers the actual protection settings:
 Approving the environment run is a deliberate action to publish. This document
 does not assert that the provider settings are configured: they are repository
 configuration, not tracked files. Until they are in place, the source check and
-the existing gate stop the workflow and publish nothing. The gate also rejects
-tags that are not stable SemVer.
+the existing gate stop the workflow and publish nothing. The `release`
+workflow separately rejects tags that do not match the stable
+`vMAJOR.MINOR.PATCH` version-tag format, independent of the environment's
+`v*.*.*` tag restriction.
 
 Environment protection is a deliberate-action control, not an authorization
-boundary. A required reviewer ensures that a person approves that specific run;
-it does not prevent a repository writer from editing these workflow files or
-the environment settings. Treat the gate as evidence of intent to publish, not
-as proof that only trusted code can reach the registry.
+boundary. An environment approval records that a person approved that specific
+run; founder self-review means it may be the same person who prepared the
+release. It does not prevent a repository writer from editing these workflow
+files or the environment settings. Treat the gate as evidence of intent to
+publish, not as proof that only trusted code can reach the registry.
 
 The workflows do not claim independent human approval in YAML. They require the
-provider to report that the environment has a reviewer and self-review
-protection; they do not verify a reviewer's identity, independence, or that a
-human inspected the release artifacts.
+provider to report the sole-founder policy: `pcguest` as the only reviewer,
+self-review explicitly permitted, and administrator bypass disabled. Founder
+self-review is intentional, so the check is not evidence of independent review
+or that a human inspected the release artifacts.
 
 Recommended hardening, not yet verified: move `DOCKERHUB_USERNAME`,
 `DOCKERHUB_TOKEN`, and `ATB_SIGNING_KEY_PEM` from repository secrets to
 environment-scoped secrets on the `release` and `docker-release` environments,
 so a workflow change cannot read them without an approved run. The source now
-fails closed when the environment API does not report
-`prevent_self_review: true`, but the actual provider setting and the secret
-scope change remain administrator actions not verified by repository tests.
+fails closed unless the environment API reports the sole-founder policy
+(`pcguest` only, `prevent_self_review: false`, `can_admins_bypass: false`) and
+the expected deployment restriction, but the actual provider settings and the
+secret scope change remain administrator actions not verified by repository
+tests.
 
 ### Docker publication is manual
 

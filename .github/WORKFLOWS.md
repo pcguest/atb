@@ -2,7 +2,7 @@
 
 | Workflow | Purpose |
 | --- | --- |
-| `ci.yml` | Cross-platform build, tests, SDK parity, version/support checks, docs, and smoke gates |
+| `ci.yml` | Cross-platform build, tests, SDK parity, version/support checks, docs, smoke gates, and read-only verification of the protected `release` and `docker-release` environments on same-repository pull requests to `main` |
 | `security.yml` | History, source, dependency, filesystem, and image security scans |
 | `codeql.yml` | GitHub CodeQL analysis |
 | `release.yml` | Validate, build, verify, gate, and publish non-Docker release artefacts |
@@ -15,6 +15,16 @@ exposes the checkout as a local Go module to downstream integration jobs.
 A tag push triggers `release.yml` only. `docker-publish.yml` has no tag trigger;
 it publishes only when dispatched manually with `confirm=PUBLISH`, a stable
 SemVer tag, and that tag's commit SHA.
+
+Every same-repository pull request to `main` also runs a read-only
+`Release Environment Verification` job in `ci.yml`. It checks out with
+`persist-credentials: false` and runs `scripts/verify-release-environment.sh`
+for both the `release` and `docker-release` environments with
+`GH_TOKEN: ${{ github.token }}` under `permissions: contents: read`. The job
+has no deployment environment, publication steps, registry calls, or release
+secrets; fork pull requests are skipped. A pass reports the environment
+configuration GitHub returns at check time: it is configuration-drift
+detection, not evidence of independent review.
 
 Environment protection is a deliberate-action control, not an authorization
 boundary. Requiring reviewers on the `release` and `docker-release`
