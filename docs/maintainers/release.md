@@ -507,6 +507,78 @@ gh issue comment <N> --repo pcguest/atb --body "Closed by v<NEW>. <brief note>."
 gh issue close <N> --repo pcguest/atb
 ```
 
+## Hosted release-workflow rehearsal
+
+`.github/workflows/release-rehearsal.yml` is a manual-only, non-publishing
+rehearsal of the signed release-manifest hand-off. It enters no release
+environment, holds no registry credential, requests no OIDC permission,
+performs no publication step, and does not read the release-gate variable;
+publishing stays gated exactly as before. Its evidence is the run record
+itself: source and consumer run ids, the commit SHA, the manifest SHA-256,
+and the job outcomes.
+
+The rehearsal substitutes branch dispatch metadata for the production
+tag-push metadata, so these production checks are deliberately left
+unexercised:
+
+- the source-run tag-push (`event == push`) check;
+- tag-ref binding: comparing the source run's head branch to the release
+  tag, and revalidating `refs/tags/<tag>^{commit}` against the workflow SHA;
+- the release gate and the `release` environment protection policy;
+- the gold-gate job-conclusion requirement in source-run resolution;
+- offline founder signing with the retained `atb-release-2026` key and the
+  committed `release/signers.json` allowlist (the rehearsal signs in-run
+  with a disposable Ed25519 key and rebuilds the allowlist from the
+  dispatch public key);
+- tag-bound version source: production verifies the version taken from the
+  release tag (`GITHUB_REF_NAME#v`) against the manifest, while the
+  rehearsal has no tag and derives the expected version from the trusted
+  checked-out source (it builds `cmd/atb` from this commit and reads that
+  build's version). The expected version is therefore independent of both
+  the manifest and the retrieved binary, and the retrieved binary is never
+  executed;
+- registry existence preflights and every publication step.
+
+Everything else transcribes the production path (a release-contract test
+pins the shared step markers against drift): the `atb-release` verifier
+build, the unsigned manifest generation with its artefact-count guard, the
+source-run resolution guard (head branch, head SHA, completed status,
+workflow path, and job conclusions, with the substituted values), the
+`gh run download` retrieval with the job token, the detached-signature
+intake with the 64-byte check, and
+`atb-release verify --require-all-artefacts` over the retrieved artefacts.
+The consumer treats every retrieved file as data: it verifies the detached
+signature and each artefact hash without executing a downloaded artefact,
+and the expected version used by both positive verification and the
+modified-artefact control comes from the checked-out source.
+
+Run it after landing the workflow on a rehearsal branch, dispatching both
+runs from the same ref with no commits in between (the consumer's head-SHA
+guard rejects a source run from any other commit):
+
+```bash
+BRANCH=<rehearsal-branch>
+gh workflow run release-rehearsal.yml --ref "$BRANCH"
+# After the source run completes, capture its run id as SOURCE_RUN, then:
+SIG="$(gh run view "$SOURCE_RUN" --log | sed -n 's/.*REHEARSAL_MANIFEST_SIGNATURE=//p' | tail -n 1)"
+PUB="$(gh run view "$SOURCE_RUN" --log | sed -n 's/.*REHEARSAL_SIGNER_PUBLIC_KEY=//p' | tail -n 1)"
+gh workflow run release-rehearsal.yml --ref "$BRANCH" \
+  -f source_run_id="$SOURCE_RUN" \
+  -f manifest_signature="$SIG" \
+  -f signer_public_key="$PUB"
+```
+
+The consumer run proves three things and fails otherwise: the retrieved
+artefacts verify against the disposable-key signature, a wrong source run
+(the consumer's own in-progress run id) is rejected by the completed-status
+guard, and a byte-modified artefact is rejected with a size mismatch. The
+consumer's job summary records the acceptance evidence: source and consumer
+run ids, commit SHA, manifest SHA-256, and the outcome of each check.
+
+Optionally, dispatch the consumer once with `source_run_id` pointing at any
+other completed run in the repository to watch the resolution guard reject
+a real mis-dispatch end to end; that dispatch is expected to fail.
+
 ## Recovery exercise
 
 Quarterly, restore the project from a fresh clone, run the full gate, restore
