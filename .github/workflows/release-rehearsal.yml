@@ -181,6 +181,23 @@ jobs:
       - name: Build atb-release verifier
         run: go build -tags noembed -o /tmp/atb-release ./cmd/atb-release
 
+      # Production binds the expected version independently from the release
+      # tag. A branch dispatch has no tag, so derive it from the trusted
+      # checked-out source at this commit instead. The consumer never executes
+      # a downloaded artefact; the retrieved binary is only ever treated as
+      # data.
+      - name: Derive expected version from the checked-out source
+        run: |
+          set -euo pipefail
+          go build -tags noembed -o "${RUNNER_TEMP}/atb-source" ./cmd/atb
+          REHEARSAL_VERSION="$("${RUNNER_TEMP}/atb-source" version | awk '{print $2}')"
+          if [[ ! "${REHEARSAL_VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Checked-out source did not yield a stable SemVer version; got '${REHEARSAL_VERSION}'."
+            exit 1
+          fi
+          echo "Derived expected version ${REHEARSAL_VERSION} from the checked-out source."
+          echo "REHEARSAL_VERSION=${REHEARSAL_VERSION}" >> "${GITHUB_ENV}"
+
       # Production "Resolve signed manifest source run" step with substituted
       # metadata: the source run is a branch dispatch of this workflow, not a
       # tag push of release.yml, so the branch comparison uses the dispatch
@@ -317,17 +334,15 @@ jobs:
             > signers-rehearsal.json
 
       # Production "Verify signed release manifest before publication" step,
-      # transcribed with two substitutions: production binds the version
-      # independently from the tag being published, while the rehearsal
-      # derives it from the retrieved binary itself, so this leg detects
-      # only manifest-vs-binary version disagreement; and the signers
-      # allowlist is the rebuilt rehearsal one.
+      # transcribed with two substitutions: production binds the version from
+      # the tag being published, while the rehearsal uses the version derived
+      # from the checked-out source, so the retrieved binary is only hashed as
+      # data and never executed; and the signers allowlist is the rebuilt
+      # rehearsal one.
       - name: Verify retrieved artefacts against the signed manifest
         id: verify
         run: |
           set -euo pipefail
-          chmod +x artifacts/cli/atb-linux-amd64
-          REHEARSAL_VERSION="$(./artifacts/cli/atb-linux-amd64 version | awk '{print $2}')"
           args=(
             --manifest artifacts/manifest/release-manifest.json
             --signature artifacts/manifest/release-manifest.sig
@@ -359,7 +374,6 @@ jobs:
           tampered="${RUNNER_TEMP}/atb-linux-amd64.tampered"
           cp artifacts/cli/atb-linux-amd64 "${tampered}"
           printf '\n' >> "${tampered}"
-          REHEARSAL_VERSION="$(./artifacts/cli/atb-linux-amd64 version | awk '{print $2}')"
           args=(
             --manifest artifacts/manifest/release-manifest.json
             --signature artifacts/manifest/release-manifest.sig

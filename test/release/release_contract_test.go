@@ -1334,3 +1334,64 @@ func TestReleaseRehearsalResolvesSourceRunWithProductionGuards(t *testing.T) {
 		t.Errorf("rehearsal workflow does not declare the build job name %q", jobName)
 	}
 }
+
+// The consumer must establish the expected version from the trusted checkout
+// before it touches the retrieved artefacts. It derives the version by
+// building cmd/atb from the same commit and reading that build, then treats
+// every downloaded file as data: signature and artefact hashes are checked
+// without ever executing the retrieved binary. A previous revision ran
+// ./artifacts/cli/atb-linux-amd64 version to discover the version, which
+// executed unverified downloaded content before the signature check.
+func TestReleaseRehearsalConsumerNeverExecutesDownloadedArtefacts(t *testing.T) {
+	workflow := readRepositoryFile(t, ".github/workflows/release-rehearsal.yml")
+	consumeJob := workflowJobSection(t, workflow, "consume")
+
+	deriveStep := workflowStepSection(t, "release-rehearsal.yml", consumeJob, "Derive expected version from the checked-out source")
+	for _, required := range []string{
+		`go build -tags noembed -o "${RUNNER_TEMP}/atb-source" ./cmd/atb`,
+		`REHEARSAL_VERSION="$("${RUNNER_TEMP}/atb-source" version`,
+		`echo "REHEARSAL_VERSION=${REHEARSAL_VERSION}" >> "${GITHUB_ENV}"`,
+	} {
+		if !strings.Contains(deriveStep, required) {
+			t.Errorf("rehearsal consumer does not derive the expected version from the checked-out source (%q)", required)
+		}
+	}
+
+	// No downloaded artefact may be executed, chmod-ed for execution, or used
+	// to discover the expected version. The retrieved files may appear only as
+	// data passed to --artefact or copied for the tamper control.
+	for _, forbidden := range []string{
+		"./artifacts/cli/atb-linux-amd64",
+		"chmod +x artifacts/cli",
+		"atb-linux-amd64 version",
+		"atb-linux-amd64 --version",
+		"$(artifacts/cli/",
+		"$(./artifacts/cli/",
+		"`artifacts/cli/",
+		"`./artifacts/cli/",
+	} {
+		if strings.Contains(consumeJob, forbidden) {
+			t.Errorf("rehearsal consumer executes a downloaded artefact (%q)", forbidden)
+		}
+	}
+	if got := strings.Count(consumeJob, `REHEARSAL_VERSION="`); got != 1 {
+		t.Errorf("rehearsal consumer assigns REHEARSAL_VERSION %d times; want exactly one source-derived value", got)
+	}
+
+	verifyStep := workflowStepSection(t, "release-rehearsal.yml", consumeJob, "Verify retrieved artefacts against the signed manifest")
+	if !strings.Contains(verifyStep, `--version "${REHEARSAL_VERSION}"`) {
+		t.Error("rehearsal verification does not use the version derived from the checked-out source")
+	}
+
+	tamperedStep := workflowStepSection(t, "release-rehearsal.yml", consumeJob, "Reject a modified artefact")
+	if !strings.Contains(tamperedStep, `--version "${REHEARSAL_VERSION}"`) {
+		t.Error("modified-artefact control does not use the version derived from the checked-out source")
+	}
+
+	deriveAt := strings.Index(consumeJob, "Derive expected version from the checked-out source")
+	downloadAt := strings.Index(consumeJob, "Download release artefacts from the source run")
+	verifyAt := strings.Index(consumeJob, "Verify retrieved artefacts against the signed manifest")
+	if deriveAt < 0 || downloadAt < 0 || verifyAt < 0 || deriveAt > downloadAt || deriveAt > verifyAt {
+		t.Error("the expected version is not derived from the checked-out source before the retrieved artefacts are downloaded or verified")
+	}
+}

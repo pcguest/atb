@@ -530,10 +530,13 @@ unexercised:
   committed `release/signers.json` allowlist (the rehearsal signs in-run
   with a disposable Ed25519 key and rebuilds the allowlist from the
   dispatch public key);
-- independent version binding: production verifies the tag version
-  against the manifest, while the rehearsal derives the expected version
-  from the retrieved binary itself, so only manifest-versus-binary
-  disagreement is detectable;
+- tag-bound version source: production verifies the version taken from the
+  release tag (`GITHUB_REF_NAME#v`) against the manifest, while the
+  rehearsal has no tag and derives the expected version from the trusted
+  checked-out source (it builds `cmd/atb` from this commit and reads that
+  build's version). The expected version is therefore independent of both
+  the manifest and the retrieved binary, and the retrieved binary is never
+  executed;
 - registry existence preflights and every publication step.
 
 Everything else transcribes the production path (a release-contract test
@@ -544,6 +547,10 @@ workflow path, and job conclusions, with the substituted values), the
 `gh run download` retrieval with the job token, the detached-signature
 intake with the 64-byte check, and
 `atb-release verify --require-all-artefacts` over the retrieved artefacts.
+The consumer treats every retrieved file as data: it verifies the detached
+signature and each artefact hash without executing a downloaded artefact,
+and the expected version used by both positive verification and the
+modified-artefact control comes from the checked-out source.
 
 Run it after landing the workflow on a rehearsal branch, dispatching both
 runs from the same ref with no commits in between (the consumer's head-SHA
