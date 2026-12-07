@@ -1191,3 +1191,146 @@ func TestPublishingRemainsDisabledByTheReleaseGate(t *testing.T) {
 		}
 	}
 }
+
+// The rehearsal workflow exists to exercise the production manifest build,
+// cross-run retrieval, and verification path without publishing anything.
+// Its contract keeps it manual-only and non-publishing, and pins the guard
+// substitutions it makes instead of the production tag-push metadata.
+func TestReleaseRehearsalIsManualAndNonPublishing(t *testing.T) {
+	workflow := readRepositoryFile(t, ".github/workflows/release-rehearsal.yml")
+
+	onStart := strings.Index(workflow, "\non:\n")
+	permissionsStart := strings.Index(workflow, "\npermissions:\n")
+	if onStart < 0 || permissionsStart <= onStart {
+		t.Fatal("rehearsal workflow trigger block boundaries not found")
+	}
+	triggerBlock := workflow[onStart:permissionsStart]
+	if !strings.Contains(triggerBlock, "workflow_dispatch:") {
+		t.Error("rehearsal workflow does not declare manual dispatch")
+	}
+	for _, forbidden := range []string{
+		"\n  push:", "tags:", "schedule:", "workflow_run:", "workflow_call:",
+	} {
+		if strings.Contains(triggerBlock, forbidden) {
+			t.Errorf("rehearsal workflow is automatically reachable (%q)", forbidden)
+		}
+	}
+
+	// The rehearsal must not hold release authority or credentials of any kind.
+	for _, forbidden := range []string{
+		"\n    environment:",
+		"id-token",
+		"contents: write",
+		"write-all",
+		"actions: write",
+		"packages: write",
+		"deployments: write",
+		"pull-requests: write",
+		"secrets.",
+		"RELEASE_GATE_ENABLED",
+		"gh release",
+		"npm publish",
+		"docker push",
+		"pypa/gh-action-pypi-publish",
+		"@latest",
+	} {
+		if strings.Contains(workflow, forbidden) {
+			t.Errorf("rehearsal workflow contains forbidden publishing path or credential %q", forbidden)
+		}
+	}
+
+	for _, required := range []string{
+		"permissions:\n  contents: read",
+		// Both checkouts must drop the credential helper.
+		"persist-credentials: false",
+		// Dispatch selects the source or consumer path; there is no other trigger.
+		"if: inputs.source_run_id == ''",
+		"if: inputs.source_run_id != ''",
+		// Cross-run retrieval needs the read-only actions permission.
+		"actions: read",
+		// The signing key is disposable and generated in-run; no retained or
+		// secret key may back the rehearsal.
+		"openssl genpkey -algorithm ED25519",
+		// Production retrieval with the job token, not a PAT or secret.
+		"GH_TOKEN: ${{ github.token }}",
+		`gh run download "${SOURCE_RUN}"`,
+		// Production detached-signature intake, reused verbatim.
+		"base64 -d > artifacts/manifest/release-manifest.sig",
+		`[ "${signature_bytes}" != "64" ]`,
+		// Production verification call, reused.
+		"atb-release verify",
+		"--require-all-artefacts",
+		`--commit "${GITHUB_SHA}"`,
+		// The exact permissions each job may hold, nothing broader.
+		"permissions:\n      contents: read\n    steps:",
+		"actions: read\n    steps:",
+		// An empty artefact set must fail the build, not warn.
+		"if-no-files-found: error",
+		// Rejection controls: an ineligible source run and a modified artefact
+		// must both be rejected for the right reason, or the rehearsal has
+		// proved nothing.
+		`if resolve_source_run "${GITHUB_RUN_ID}"`,
+		"must be a completed build run; got status=in_progress",
+		`if [ "${status}" -ne 2 ]; then`,
+		`grep -F "size mismatch" "${RUNNER_TEMP}/tampered.err"`,
+	} {
+		if !strings.Contains(workflow, required) {
+			t.Errorf("rehearsal workflow does not enforce %q", required)
+		}
+	}
+}
+
+func TestReleaseRehearsalResolvesSourceRunWithProductionGuards(t *testing.T) {
+	workflow := readRepositoryFile(t, ".github/workflows/release-rehearsal.yml")
+	consumeJob := workflowJobSection(t, workflow, "consume")
+	sourceStep := workflowStepSection(t, "release-rehearsal.yml", consumeJob, "Resolve rehearsal source run and reject an ineligible run")
+	for _, required := range []string{
+		`gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${candidate_run}"`,
+		"/jobs",
+		".head_branch",
+		`[ "${source_branch}" != "${GITHUB_REF_NAME}" ]`,
+		`[ "${head_sha}" != "${GITHUB_SHA}" ]`,
+		`[ "${status}" != "completed" ]`,
+		`ok("Rehearse Release Manifest Build")`,
+	} {
+		if !strings.Contains(sourceStep, required) {
+			t.Errorf("rehearsal source-run resolution does not enforce %q", required)
+		}
+	}
+	// The rehearsal substitutes dispatch metadata for the production tag-push
+	// metadata; the substitution must stay explicit and must not claim to
+	// check the production event.
+	if !strings.Contains(sourceStep, `[ "${event}" != "workflow_dispatch" ]`) {
+		t.Error("rehearsal source-run resolution does not substitute the dispatch event for the production tag-push check")
+	}
+	if strings.Contains(sourceStep, `[ "${event}" != "push" ]`) {
+		t.Error("rehearsal source-run resolution claims to check the production tag-push event")
+	}
+
+	buildJob := workflowJobSection(t, workflow, "build", "consume")
+	manifestStep := workflowStepSection(t, "release-rehearsal.yml", buildJob, "Generate unsigned release manifest")
+	if !strings.Contains(manifestStep, `"${glob_count}" -eq 0`) {
+		t.Error("rehearsal manifest generation does not guard on the artefact count")
+	}
+	if strings.Contains(manifestStep, `"${#glob_count}" -eq 0`) {
+		t.Error("rehearsal manifest generation guards on the string length of the artefact count")
+	}
+
+	// The source-run jobs predicate must reference the build job's actual
+	// name; a rename otherwise breaks the resolution guard only at runtime.
+	nameMarker := "\n    name: "
+	nameStart := strings.Index(buildJob, nameMarker)
+	if nameStart < 0 {
+		t.Fatal("rehearsal build job has no name")
+	}
+	jobName := strings.TrimSpace(strings.SplitN(buildJob[nameStart+len(nameMarker):], "\n", 2)[0])
+	if jobName == "" {
+		t.Fatal("rehearsal build job name is empty")
+	}
+	if !strings.Contains(consumeJob, fmt.Sprintf("ok(%q)", jobName)) {
+		t.Errorf("rehearsal jobs predicate does not reference the build job name %q", jobName)
+	}
+	if !strings.Contains(workflow, "name: "+jobName) {
+		t.Errorf("rehearsal workflow does not declare the build job name %q", jobName)
+	}
+}
