@@ -42,9 +42,10 @@ npm CLI or UI. This workflow never publishes the package publicly on its own.
 First-time package registration remains a separate, founder-authorised
 operation; this workflow does not publish a placeholder.
 
-Residual risk: a repository writer can edit this workflow. Environment required
-reviewers and tag protection are the controls for a publication run; the OIDC
-exchange only grants a short-lived credential to the approved run.
+Residual risk: a repository writer can edit this workflow. Environment reviewer
+restrictions, deployment restrictions, and tag protection are the controls for
+a publication run; the OIDC exchange only grants a short-lived credential to
+the approved run.
 
 Optional S3 WORM automation uses `ATB_WORM_S3_ACCESS_KEY_ID` and
 `ATB_WORM_S3_SECRET_ACCESS_KEY`, scoped to the minimum required object-write
@@ -58,9 +59,12 @@ cannot publish until all of the following repository settings exist:
 
 - Repository variable `RELEASE_GATE_ENABLED` set to `true`.
 - A protected `release` environment, used by the `Release` workflow's publish
-  job, with required reviewers.
+  job, with `pcguest` as the sole required reviewer, founder self-review
+  permitted, administrative bypass disabled, and a single custom deployment
+  tag restriction `tag:v*.*.*`.
 - A protected `docker-release` environment, used by the `Docker Publish`
-  workflow's publish job, with required reviewers.
+  workflow's publish job, with the same sole-founder reviewer policy and a
+  single custom deployment branch restriction `branch:main`.
 
 ### Source-enforced checks
 
@@ -72,11 +76,40 @@ The workflows fail closed on checks that are visible in the repository:
   (`scripts/verify-release-environment.sh <environment>`), so code from the
   checkout is not executed until the checked-out commit and tag are confirmed
   to resolve to the expected SHA. The environment check reads the environment
-  from the GitHub API using the job's `GH_TOKEN` and exits non-zero unless the
-  response contains a `required_reviewers` protection rule with at least one
-  reviewer and `prevent_self_review == true`. API errors, malformed JSON, a
-  missing rule, zero reviewers, and a missing or false `prevent_self_review`
-  all fail the job.
+  and its deployment branch policies from the GitHub API using the job's
+  `GH_TOKEN`. It exits non-zero unless there is exactly one
+  `required_reviewers` rule naming `pcguest` as the sole reviewer, with
+  `prevent_self_review` explicitly `false` and `can_admins_bypass` explicitly
+  `false`. The `release` environment must have exactly one custom deployment
+  tag restriction, `tag:v*.*.*`; `docker-release` must have exactly one custom
+  deployment branch restriction, `branch:main`. API errors, malformed JSON, a
+  missing or duplicate rule, a different reviewer, a missing or wrong flag,
+  extra or wrong deployment restrictions, and a mismatched environment name
+  all fail the job. The `v*.*.*` tag pattern is only the environment's
+  deployment restriction: `release.yml` separately enforces the stable
+  `vMAJOR.MINOR.PATCH` version-tag format before publication.
+- `ci.yml` runs a read-only `Release Environment Verification` job on every
+  same-repository pull request targeting `main`. It checks out with
+  `persist-credentials: false` and runs
+  `scripts/verify-release-environment.sh release` and
+  `scripts/verify-release-environment.sh docker-release` with the job's
+  `GH_TOKEN` under `permissions: contents: read`. The job has no deployment
+  environment, publication steps, registry calls, or release secrets; fork
+  pull requests are skipped because their token cannot attest this
+  repository's configuration. A pass means GitHub currently reports the
+  sole-founder policy for both environments — configuration-drift detection
+  before merge, not evidence that this pull request or any release was
+  independently reviewed.
+- Both publish gates verify the signed release manifest before their first
+  external write: `release.yml` before creating the draft GitHub Release, and
+  `docker-publish.yml` before Docker Hub login and the staging push. Each
+  requires a detached signature over the canonical manifest, resolves a
+  completed `Release` push run at the same commit whose validate, build,
+  verify, and gold-gate jobs succeeded, and checks the version, source commit,
+  and every artefact hash before any external write. A tag push therefore
+  builds and verifies the artefacts and uploads the unsigned manifest, and
+  its publish job is skipped; see
+  [release manifest signing](./release-signing.md).
 - `docker-publish.yml` pushes only a unique staging tag
   (`staging-<version>-<run-id>-<run-attempt>`) first. It resolves the staging
   index digest and each `linux/amd64` and `linux/arm64` child manifest digest,
@@ -87,14 +120,35 @@ The workflows fail closed on checks that are visible in the repository:
 - `release.yml` keeps the GitHub Release in draft after staging the npm
   package; it does not make the release public from CI.
 
+### Signed release manifest
+
+Release publication is gated on a detached Ed25519 signature over a canonical
+manifest of the exact release artefacts. The build job in `release.yml`
+generates an unsigned `release-manifest.json` from the artefacts it will
+publish and uploads it as the `release-manifest` action artifact. The publish
+job requires a signature: it resolves from `release_run_id` a completed
+`Release` push run at the same commit whose validate, build, verify, and
+gold-gate jobs succeeded, downloads that run's artefacts and manifest,
+verifies the signature, version, commit, and every artefact hash, and only
+then makes its first external write (the draft GitHub Release).
+PyPI and npm staging follow the same gate. `docker-publish.yml` runs the same
+verification before Docker Hub login and the staging push. A tag push skips
+the publish job entirely; publication needs an explicit signed dispatch
+carrying the manifest signature. This proves that the allowlisted key holder
+authorised those exact bytes, not that the build is reproducible or that the
+artefacts are correct. See [release manifest signing](./release-signing.md).
+
 ### Provider-administered controls
 
 GitHub, not this repository, administers the actual protection settings:
 
-- The reviewer identities and count, and the `prevent_self_review` setting, are
-  configured by repository administrators on each environment. The API check
-  can confirm the configuration that GitHub reports for this run; it cannot
-  prove who reviews the run or that the reviewer is independent.
+- The reviewer identity and count, the `prevent_self_review` and
+  `can_admins_bypass` settings, and the deployment restrictions are configured
+  by repository administrators on each environment. The policy is deliberately
+  `pcguest` as the sole reviewer, with founder self-review permitted and
+  administrative bypass disabled; this is an operator control, not independent
+  review. The API check can confirm the configuration that GitHub reports for
+  this run; it cannot prove who authored or reviewed the release.
 - Branch protection, tag protection, deployment branch policies, environment
   secrets, and organisation policies are also provider-side. They are not
   encoded in these workflows.
@@ -102,37 +156,46 @@ GitHub, not this repository, administers the actual protection settings:
 Approving the environment run is a deliberate action to publish. This document
 does not assert that the provider settings are configured: they are repository
 configuration, not tracked files. Until they are in place, the source check and
-the existing gate stop the workflow and publish nothing. The gate also rejects
-tags that are not stable SemVer.
+the existing gate stop the workflow and publish nothing. The `release`
+workflow separately rejects tags that do not match the stable
+`vMAJOR.MINOR.PATCH` version-tag format, independent of the environment's
+`v*.*.*` tag restriction.
 
 Environment protection is a deliberate-action control, not an authorization
-boundary. A required reviewer ensures that a person approves that specific run;
-it does not prevent a repository writer from editing these workflow files or
-the environment settings. Treat the gate as evidence of intent to publish, not
-as proof that only trusted code can reach the registry.
+boundary. An environment approval records that a person approved that specific
+run; founder self-review means it may be the same person who prepared the
+release. It does not prevent a repository writer from editing these workflow
+files or the environment settings. Treat the gate as evidence of intent to
+publish, not as proof that only trusted code can reach the registry.
 
 The workflows do not claim independent human approval in YAML. They require the
-provider to report that the environment has a reviewer and self-review
-protection; they do not verify a reviewer's identity, independence, or that a
-human inspected the release artifacts.
+provider to report the sole-founder policy: `pcguest` as the only reviewer,
+self-review explicitly permitted, and administrator bypass disabled. Founder
+self-review is intentional, so the check is not evidence of independent review
+or that a human inspected the release artifacts.
 
 Recommended hardening, not yet verified: move `DOCKERHUB_USERNAME`,
 `DOCKERHUB_TOKEN`, and `ATB_SIGNING_KEY_PEM` from repository secrets to
 environment-scoped secrets on the `release` and `docker-release` environments,
 so a workflow change cannot read them without an approved run. The source now
-fails closed when the environment API does not report
-`prevent_self_review: true`, but the actual provider setting and the secret
-scope change remain administrator actions not verified by repository tests.
+fails closed unless the environment API reports the sole-founder policy
+(`pcguest` only, `prevent_self_review: false`, `can_admins_bypass: false`) and
+the expected deployment restriction, but the actual provider settings and the
+secret scope change remain administrator actions not verified by repository
+tests.
 
 ### Docker publication is manual
 
 `docker-publish.yml` has no tag trigger. Publish an image by dispatching the
-workflow with three required inputs:
+workflow with five required inputs:
 
 - `confirm`: must be exactly `PUBLISH`.
 - `tag`: a stable SemVer tag, `vMAJOR.MINOR.PATCH`.
 - `expected_sha`: the full 40-character lowercase hex commit SHA that the tag
   must resolve to.
+- `release_run_id`: the completed `Release` push run for that tag whose
+  validate, build, verify, and gold-gate jobs succeeded.
+- `manifest_signature`: base64 of the detached manifest signature.
 
 The gate rejects any repository other than `pcguest/atb`, a wrong confirmation
 string, a malformed tag or SHA, a `RELEASE_GATE_ENABLED` value other than
@@ -140,6 +203,23 @@ string, a malformed tag or SHA, a `RELEASE_GATE_ENABLED` value other than
 manifest carries `vMAJOR.MINOR.PATCH` and `vMAJOR.MINOR` only. Promoting
 `:latest` is a separate, explicitly approved operation and never happens
 automatically.
+
+Before Docker Hub login and the staging push, the workflow downloads that
+run's release artefacts and signed manifest and verifies the full artefact
+set. The image digest is produced only by the push, so it is not bound by
+that pre-write check; the manifest binds the release version, source commit,
+and release artefact hashes, and the image is built from that same tag commit.
+
+Limits of this gate:
+
+- The image is a separate build with different linker flags; its `atb` binary
+  is not byte-identical to the manifest's CLI binaries, and a consumer cannot
+  verify the image from the manifest. The manifest proves the release artefact
+  set and source commit only.
+- `docker-publish.yml` executes workflow code from the dispatched ref (`main`),
+  not the tag, so a writer who can change `main` can weaken the gate. Protected
+  `main` and the `docker-release` environment approval are the controls; the
+  Docker gate is not tag-bound.
 
 The unprivileged `build` jobs have no registry credentials and never push;
 they validate the tag locally. Publication rebuilds the multi-architecture
@@ -282,7 +362,7 @@ gh pr create \
 
 Merge the release PR to `main` after CI passes.
 
-## 6. Tag from `main` and wait for CI
+## 6. Tag from `main`, build, and sign the manifest
 
 ```bash
 git switch main
@@ -291,18 +371,63 @@ git tag -a v<NEW> -m "v<NEW>"
 git push origin v<NEW>
 ```
 
-Wait for the tag-triggered `Release` workflow to succeed. Do not create a
-GitHub Release manually: the `Release` workflow owns the draft, registry
-publication, and retained evidence bundle. It leaves the GitHub Release in
-draft; a maintainer makes it public only after the npm package is public.
+Wait for the tag-triggered `Release` run's validate, build, verify, and
+gold-gate jobs to succeed. Its publish job is skipped because publication
+runs only on a manual dispatch; a tag push never enters the publish job or
+reaches the signature gate. The build produces an unsigned canonical
+`release-manifest.json` from exactly the artefacts the publish job will ship
+and uploads it as the `release-manifest` action artifact.
+
+A tag push no longer publishes on its own. Do not create a GitHub Release
+manually: the `Release` workflow owns the draft, registry publication, and
+retained evidence bundle. It leaves the GitHub Release in draft; a maintainer
+makes it public only after the npm package is public.
+
+Download that build's manifest (see
+[release manifest signing](./release-signing.md)):
+
+```bash
+gh run download <BUILD_RUN_ID> --repo pcguest/atb -n release-manifest
+```
+
+Before signing, review `release-manifest.json`: the version, `source_commit`,
+signer key id, and artefact names and hashes. Confirm `signer.key_id` is
+`atb-release-2026` and `signer.der_sha256` is
+`46f098a593e93b887f03551e39f5c5e1fafd058b1924d75afb1ebd05a5ab2b9f`, compared with
+a fingerprint pinned out of band: a swapped allowlist can keep the same key id,
+so the fingerprint check is part of the human authorisation. The signature
+authorises exactly those recorded values, and signing is the human
+authorisation step, not an automated one.
+
+Sign the exact bytes as the founder and encode the signature on one line:
+
+```bash
+openssl pkeyutl -sign -inkey atb-release-2026.private.pem \
+  -rawin -in release-manifest.json -out release-manifest.sig
+base64 < release-manifest.sig | tr -d '\n' > release-manifest.sig.b64
+```
+
+Then dispatch `Release` on the tag with the completed build run and the base64
+signature:
+
+```bash
+gh workflow run release.yml --repo pcguest/atb --ref v<NEW> \
+  -f release_run_id=<BUILD_RUN_ID> \
+  -f manifest_signature="$(cat release-manifest.sig.b64)"
+```
+
+The dispatch requires a completed `Release` push run at the same commit whose
+validate, build, verify, and gold-gate jobs succeeded. The manifest and
+signature are attached to the draft GitHub Release.
 
 The `Release` workflow contains its own gold gate (`make gate-gold-release`,
 including the repository's ≥80% aggregate Go coverage threshold). A tag push
 triggers only `Release`; `Docker Publish` has no tag trigger and does not run
-on a tag push. Dispatch it separately with `confirm=PUBLISH`, the tag, and its
-commit SHA. Both must be green before announcing the release. A manual dispatch
-of `release.yml` builds and verifies artefacts but cannot publish without a
-tag.
+on a tag push. Dispatch it with `confirm=PUBLISH`, the tag, its commit SHA, the
+same tag-push build run (`release_run_id`), and the same `manifest_signature`.
+The Docker gate checks that run's validate, build, verify, and gold-gate jobs
+before Docker Hub login. Both publication paths must complete before
+announcing the release.
 
 Publication stages immutable artefacts in a fixed order: publish already
 verified artefacts, append all capture evidence before signing the retained
@@ -325,20 +450,35 @@ and attaches the final ATB release-evidence bundle, and leaves the GitHub
 Release in draft. After the run, review the staged npm version and approve it
 with 2FA through the npm CLI or UI; the workflow itself never publishes the
 package publicly. Make the GitHub Release public only after the npm version is
-public. If any step fails, leave the draft and registry state intact, record
-which immutable registries accepted the version, and fix the workflow without
-changing published bytes. GitHub does not automatically retry a partial registry
-publication, and the resumption boundary depends on how far publication got.
-Re-running a tag-triggered `Release` cannot resume after PyPI has accepted the
-version: the tag push cannot set `skip_pypi`, so the pre-publication existence
-check fails closed. Likewise, once `docker-publish.yml` has created the public
+public.
+
+Verify the signed manifest before treating the run as authoritative:
+
+```bash
+openssl pkeyutl -verify -pubin -inkey atb-release-2026.pub.pem \
+  -rawin -in release-manifest.json -sigfile release-manifest.sig
+```
+
+Alternatively, run `atb-release verify ... --require-all-artefacts` against the
+downloaded
+artefacts, as described in [release manifest signing](./release-signing.md).
+The manifest and signature are release assets on the draft GitHub Release.
+
+If any step fails, leave the draft and registry state intact, record which
+immutable registries accepted the version, and fix the workflow without
+changing published bytes. GitHub does not automatically retry a partial
+registry publication, and the resumption boundary depends on how far
+publication got. A publish dispatch without `skip_pypi` cannot resume after
+PyPI has accepted the version: the pre-publication existence check fails
+closed. Likewise, once `docker-publish.yml` has created the public
 `vMAJOR.MINOR.PATCH` image tag, re-dispatching it stops at the immutable-tag
-guard, so re-dispatch is not a valid post-promotion recovery; it is only usable
-while that public tag is still absent. For the `Release` registries, the only
-manual resumption is a `workflow_dispatch` of `Release` on the release tag with
-the appropriate skip input, used only after separately verifying that the exact
-version and artefact hashes already exist. Anything that changes published
-bytes, or a promoted image, requires a new version.
+guard, so re-dispatch is not a valid post-promotion recovery; it is only
+usable while that public tag is still absent. For the `Release` registries,
+the only manual resumption is a `workflow_dispatch` of `Release` on the
+release tag with the appropriate skip input and the signed-manifest inputs
+(`release_run_id` and `manifest_signature`), used only after separately
+verifying that the exact version and artefact hashes already exist. Anything
+that changes published bytes, or a promoted image, requires a new version.
 
 Registry publication is serialized per ref: the `Release` workflow keeps its
 workflow-level `release-<ref>` lock for build and validation, and the `publish`
@@ -347,16 +487,16 @@ A second run for the same ref waits rather than cancelling an in-progress
 publication.
 
 `Release` also accepts two `workflow_dispatch` boolean inputs, `skip_pypi` and
-`skip_npm`, both defaulting to `false`. Tag pushes cannot set them. Use a skip
-only to resume a partial publication after manually verifying that the exact
-version and the same artefact hashes already exist in that registry: the input
-removes that registry's publish step and its pre-publication existence check
-for that dispatch. With both `false` (the default, and always on a tag push),
-both registries are checked and published as before. A tag-push re-run
-therefore cannot resume after PyPI publication; it fails the existence check
-because a tag push cannot set `skip_pypi`. Resume by dispatching `Release`
-against the release tag with the appropriate skip input. Do not set a skip to
-work around a version collision.
+`skip_npm`, both defaulting to `false`. Tag pushes cannot set them and do not
+reach publication. Use a skip only to resume a partial publication after
+manually verifying that the exact version and the same artefact hashes already
+exist in that registry: the input removes that registry's publish step and its
+pre-publication existence check for that dispatch. With both `false` (the
+default), both registries are checked and published. A dispatch without
+`skip_pypi` therefore cannot resume after PyPI publication; it fails the
+existence check. Resume by dispatching `Release` against the release tag with
+the appropriate skip input and the signed-manifest inputs. Do not set a skip
+to work around a version collision.
 
 ## 8. Close tracking issues
 
@@ -366,6 +506,78 @@ Comment on any issues resolved by the release, then close them.
 gh issue comment <N> --repo pcguest/atb --body "Closed by v<NEW>. <brief note>."
 gh issue close <N> --repo pcguest/atb
 ```
+
+## Hosted release-workflow rehearsal
+
+`.github/workflows/release-rehearsal.yml` is a manual-only, non-publishing
+rehearsal of the signed release-manifest hand-off. It enters no release
+environment, holds no registry credential, requests no OIDC permission,
+performs no publication step, and does not read the release-gate variable;
+publishing stays gated exactly as before. Its evidence is the run record
+itself: source and consumer run ids, the commit SHA, the manifest SHA-256,
+and the job outcomes.
+
+The rehearsal substitutes branch dispatch metadata for the production
+tag-push metadata, so these production checks are deliberately left
+unexercised:
+
+- the source-run tag-push (`event == push`) check;
+- tag-ref binding: comparing the source run's head branch to the release
+  tag, and revalidating `refs/tags/<tag>^{commit}` against the workflow SHA;
+- the release gate and the `release` environment protection policy;
+- the gold-gate job-conclusion requirement in source-run resolution;
+- offline founder signing with the retained `atb-release-2026` key and the
+  committed `release/signers.json` allowlist (the rehearsal signs in-run
+  with a disposable Ed25519 key and rebuilds the allowlist from the
+  dispatch public key);
+- tag-bound version source: production verifies the version taken from the
+  release tag (`GITHUB_REF_NAME#v`) against the manifest, while the
+  rehearsal has no tag and derives the expected version from the trusted
+  checked-out source (it builds `cmd/atb` from this commit and reads that
+  build's version). The expected version is therefore independent of both
+  the manifest and the retrieved binary, and the retrieved binary is never
+  executed;
+- registry existence preflights and every publication step.
+
+Everything else transcribes the production path (a release-contract test
+pins the shared step markers against drift): the `atb-release` verifier
+build, the unsigned manifest generation with its artefact-count guard, the
+source-run resolution guard (head branch, head SHA, completed status,
+workflow path, and job conclusions, with the substituted values), the
+`gh run download` retrieval with the job token, the detached-signature
+intake with the 64-byte check, and
+`atb-release verify --require-all-artefacts` over the retrieved artefacts.
+The consumer treats every retrieved file as data: it verifies the detached
+signature and each artefact hash without executing a downloaded artefact,
+and the expected version used by both positive verification and the
+modified-artefact control comes from the checked-out source.
+
+Run it after landing the workflow on a rehearsal branch, dispatching both
+runs from the same ref with no commits in between (the consumer's head-SHA
+guard rejects a source run from any other commit):
+
+```bash
+BRANCH=<rehearsal-branch>
+gh workflow run release-rehearsal.yml --ref "$BRANCH"
+# After the source run completes, capture its run id as SOURCE_RUN, then:
+SIG="$(gh run view "$SOURCE_RUN" --log | sed -n 's/.*REHEARSAL_MANIFEST_SIGNATURE=//p' | tail -n 1)"
+PUB="$(gh run view "$SOURCE_RUN" --log | sed -n 's/.*REHEARSAL_SIGNER_PUBLIC_KEY=//p' | tail -n 1)"
+gh workflow run release-rehearsal.yml --ref "$BRANCH" \
+  -f source_run_id="$SOURCE_RUN" \
+  -f manifest_signature="$SIG" \
+  -f signer_public_key="$PUB"
+```
+
+The consumer run proves three things and fails otherwise: the retrieved
+artefacts verify against the disposable-key signature, a wrong source run
+(the consumer's own in-progress run id) is rejected by the completed-status
+guard, and a byte-modified artefact is rejected with a size mismatch. The
+consumer's job summary records the acceptance evidence: source and consumer
+run ids, commit SHA, manifest SHA-256, and the outcome of each check.
+
+Optionally, dispatch the consumer once with `source_run_id` pointing at any
+other completed run in the repository to watch the resolution guard reject
+a real mis-dispatch end to end; that dispatch is expected to fail.
 
 ## Recovery exercise
 

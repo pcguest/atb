@@ -1,0 +1,10 @@
+{
+  "schema": "atb.release.signers.v1",
+  "signers": [
+    {
+      "key_id": "atb-release-2026",
+      "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1Ke5wZi9vjNKFA/P8Wuzz8kJzSQTfzTV1lRU7w2+nLg=\n-----END PUBLIC KEY-----\n",
+      "der_sha256": "46f098a593e93b887f03551e39f5c5e1fafd058b1924d75afb1ebd05a5ab2b9f"
+    }
+  ]
+}

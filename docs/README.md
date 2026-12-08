@@ -50,6 +50,7 @@ without a hosted ATB service or an external custody product.
 - [Security policy](../SECURITY.md)
 - [Versioning](../VERSIONING.md)
 - [Release runbook](maintainers/release.md)
+- [Release signing](maintainers/release-signing.md)
 - [Support matrix](maintainers/support-matrix.md)
 - [Roadmap](roadmap.md)
 
