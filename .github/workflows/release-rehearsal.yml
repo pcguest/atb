@@ -1,0 +1,421 @@
+name: Release Rehearsal
+
+# Non-publishing rehearsal of the signed release-manifest hand-off. In
+# production a tag push builds the release artefacts and an unsigned
+# release-manifest.json, and a later manual dispatch retrieves those
+# artefacts from the completed build run with the job token and verifies
+# them against the founder's detached signature. This workflow rehearses
+# that path with branch dispatches instead of tag pushes and a disposable
+# in-run Ed25519 key instead of the offline founder key. It enters no
+# release environment, holds no registry credential, requests no OIDC
+# permission, performs no publication step, and never reads the release
+# gate. The substituted production checks are documented in
+# docs/maintainers/release.md.
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Source rehearsal build run (empty: run as the source build)"
+        required: false
+        type: string
+        default: ""
+      manifest_signature:
+        description: "Base64 detached Ed25519 signature over release-manifest.json (from the source run log)"
+        required: false
+        type: string
+        default: ""
+      signer_public_key:
+        description: "Base64 PEM public key of the disposable rehearsal signer (from the source run log)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-rehearsal-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Rehearse Release Manifest Build
+    if: inputs.source_run_id == ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: "1.26.11"
+
+      # Production step from release.yml, reused verbatim.
+      - name: Build atb-release verifier
+        run: go build -tags noembed -o /tmp/atb-release ./cmd/atb-release
+
+      # One-platform subset of the production "Build CLI binaries" step; the
+      # other four platforms, Python, npm, web, SBOM, and provenance artefacts
+      # are not part of this rehearsal.
+      - name: Build rehearsal CLI artefacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o dist/release/atb-linux-amd64 ./cmd/atb
+          cp LICENSE THIRD_PARTY_NOTICES dist/release/
+          (cd dist/release && sha256sum atb-linux-amd64 LICENSE THIRD_PARTY_NOTICES > checksums.txt)
+
+      # The production signers allowlist is the committed release/signers.json
+      # holding the retained founder key; the rehearsal generates a disposable
+      # key in-run (the same commands as scripts/rehearse-release-manifest.sh)
+      # and destroys it after signing.
+      - name: Generate disposable rehearsal signing key
+        run: |
+          set -euo pipefail
+          key_dir="$(mktemp -d)"
+          echo "REHEARSAL_KEY_DIR=${key_dir}" >> "${GITHUB_ENV}"
+          openssl genpkey -algorithm ED25519 -out "${key_dir}/rehearsal-key.pem" >/dev/null 2>&1
+          openssl pkey -in "${key_dir}/rehearsal-key.pem" -pubout -out "${key_dir}/rehearsal-key.pub" >/dev/null 2>&1
+          fingerprint="$(openssl pkey -pubin -in "${key_dir}/rehearsal-key.pub" -outform DER | openssl dgst -sha256 -r | awk '{print $1}')"
+          jq -n --rawfile pem "${key_dir}/rehearsal-key.pub" --arg fp "${fingerprint}" \
+            '{schema: "atb.release.signers.v1", signers: [{key_id: "atb-rehearsal-disposable", public_key_pem: $pem, der_sha256: $fp}]}' \
+            > signers-rehearsal.json
+
+      # Production "Generate unsigned release manifest" step, transcribed
+      # with these substitutions: the version comes from the built binary
+      # instead of the tag name; the signers allowlist is the disposable
+      # rehearsal key instead of the committed release/signers.json; the
+      # artefact set is the one-platform dist/release glob instead of the
+      # full release set; and the stable-SemVer skip guard, the npm-tarball
+      # requirement, and the `generated` step output are dropped because a
+      # branch dispatch has no tag. The artefact-count guard is production
+      # code, reused verbatim.
+      - name: Generate unsigned release manifest
+        run: |
+          set -euo pipefail
+          REHEARSAL_VERSION="$(./dist/release/atb-linux-amd64 version | awk '{print $2}')"
+          glob_count=0
+          args=()
+          for path in dist/release/*; do
+            [ -f "${path}" ] || continue
+            args+=(--artefact "$(basename "${path}")=${path}")
+            glob_count=$((glob_count + 1))
+          done
+          if [ "${glob_count}" -eq 0 ]; then
+            echo "::error::No release artefacts were found to bind in the release manifest."
+            exit 1
+          fi
+          /tmp/atb-release manifest \
+            --version "${REHEARSAL_VERSION}" \
+            --commit "${GITHUB_SHA}" \
+            --signers signers-rehearsal.json \
+            --key-id atb-rehearsal-disposable \
+            "${args[@]}" \
+            --output dist/release-manifest.json
+
+      # Production signs offline with the retained founder key and hands the
+      # base64 signature over through the dispatch input. The rehearsal signs
+      # in-run with the disposable key, destroys the key, and still hands the
+      # base64 signature over through the dispatch input.
+      - name: Sign manifest with the disposable key and record the hand-off
+        run: |
+          set -euo pipefail
+          key_dir="${REHEARSAL_KEY_DIR}"
+          trap 'rm -rf "${key_dir}"' EXIT
+          openssl pkeyutl -sign -inkey "${key_dir}/rehearsal-key.pem" -rawin -in dist/release-manifest.json -out dist/release-manifest.sig
+          openssl pkeyutl -verify -pubin -inkey "${key_dir}/rehearsal-key.pub" -rawin -in dist/release-manifest.json -sigfile dist/release-manifest.sig >/dev/null
+          manifest_sha256="$(sha256sum dist/release-manifest.json | awk '{print $1}')"
+          signature_b64="$(base64 -w0 dist/release-manifest.sig)"
+          public_key_b64="$(base64 -w0 "${key_dir}/rehearsal-key.pub")"
+          {
+            echo "### Release rehearsal source run"
+            echo "- Source run id: ${GITHUB_RUN_ID}"
+            echo "- Commit SHA: ${GITHUB_SHA}"
+            echo "- Ref: ${GITHUB_REF_NAME}"
+            echo "- Manifest SHA-256: ${manifest_sha256}"
+            echo "Copy the two marked values below into the consumer dispatch inputs."
+            echo "REHEARSAL_MANIFEST_SIGNATURE=${signature_b64}"
+            echo "REHEARSAL_SIGNER_PUBLIC_KEY=${public_key_b64}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          # The job log carries the same hand-off for command-line extraction.
+          echo "REHEARSAL_MANIFEST_SHA256=${manifest_sha256}"
+          echo "REHEARSAL_MANIFEST_SIGNATURE=${signature_b64}"
+          echo "REHEARSAL_SIGNER_PUBLIC_KEY=${public_key_b64}"
+
+      - name: Upload rehearsal CLI artefacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rehearsal-cli-binaries
+          if-no-files-found: error
+          path: dist/release/*
+
+      - name: Upload release manifest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rehearsal-release-manifest
+          if-no-files-found: error
+          path: dist/release-manifest.json
+
+  consume:
+    name: Rehearse Artefact Retrieval And Verification
+    if: inputs.source_run_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Cross-run artefact retrieval with the job token, as in the production
+      # publish job.
+      actions: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: "1.26.11"
+
+      # Production step from release.yml, reused verbatim.
+      - name: Build atb-release verifier
+        run: go build -tags noembed -o /tmp/atb-release ./cmd/atb-release
+
+      # Production binds the expected version independently from the release
+      # tag. A branch dispatch has no tag, so derive it from the trusted
+      # checked-out source at this commit instead. The consumer never executes
+      # a downloaded artefact; the retrieved binary is only ever treated as
+      # data.
+      - name: Derive expected version from the checked-out source
+        run: |
+          set -euo pipefail
+          go build -tags noembed -o "${RUNNER_TEMP}/atb-source" ./cmd/atb
+          REHEARSAL_VERSION="$("${RUNNER_TEMP}/atb-source" version | awk '{print $2}')"
+          if [[ ! "${REHEARSAL_VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Checked-out source did not yield a stable SemVer version; got '${REHEARSAL_VERSION}'."
+            exit 1
+          fi
+          echo "Derived expected version ${REHEARSAL_VERSION} from the checked-out source."
+          echo "REHEARSAL_VERSION=${REHEARSAL_VERSION}" >> "${GITHUB_ENV}"
+
+      # Production "Resolve signed manifest source run" step with substituted
+      # metadata: the source run is a branch dispatch of this workflow, not a
+      # tag push of release.yml, so the branch comparison uses the dispatch
+      # branch, the event check accepts workflow_dispatch, the path check
+      # names this workflow, and the jobs check names the rehearsal build job.
+      # The head-SHA, completed-status, and numeric-run guards are production
+      # checks, reused verbatim.
+      - name: Resolve rehearsal source run and reject an ineligible run
+        id: manifest-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          resolve_source_run() {
+            local candidate_run="$1"
+            if [[ ! "${candidate_run}" =~ ^[0-9]+$ ]]; then
+              echo "::error::source_run_id must be numeric; got '${candidate_run}'." >&2
+              return 1
+            fi
+            run_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${candidate_run}")"
+            head_sha="$(jq -r '.head_sha' <<< "${run_json}")"
+            status="$(jq -r '.status' <<< "${run_json}")"
+            event="$(jq -r '.event' <<< "${run_json}")"
+            workflow_path="$(jq -r '.path' <<< "${run_json}")"
+            # `.ref` is not reliably exposed on a workflow run, so this checks
+            # the head branch, as production does; production compares it to
+            # the release tag and the rehearsal compares it to the dispatch
+            # branch.
+            source_branch="$(jq -r '.head_branch // ""' <<< "${run_json}")"
+            if [ -n "${source_branch}" ] && [ "${source_branch}" != "${GITHUB_REF_NAME}" ]; then
+              echo "::error::Source run ${candidate_run} was triggered for '${source_branch}', not '${GITHUB_REF_NAME}'." >&2
+              return 1
+            fi
+            if [ "${head_sha}" != "${GITHUB_SHA}" ]; then
+              echo "::error::Source run ${candidate_run} built ${head_sha}, not ${GITHUB_SHA}." >&2
+              return 1
+            fi
+            if [ "${status}" != "completed" ]; then
+              echo "::error::Source run ${candidate_run} must be a completed build run; got status=${status}." >&2
+              return 1
+            fi
+            # Production requires a tag-push run; the rehearsal source is a
+            # manual dispatch, so the event value is substituted and the
+            # production tag-push rejection is not exercised here.
+            if [ "${event}" != "workflow_dispatch" ]; then
+              echo "::error::Source run ${candidate_run} must be a rehearsal dispatch run; got event=${event}." >&2
+              return 1
+            fi
+            if [ "${workflow_path}" != ".github/workflows/release-rehearsal.yml" ]; then
+              echo "::error::Source run ${candidate_run} was produced by ${workflow_path}, not .github/workflows/release-rehearsal.yml." >&2
+              return 1
+            fi
+            jobs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${candidate_run}/jobs")"
+            if ! jq -e '
+              def ok($p): any(.jobs[]; ((.name == $p) and (.conclusion == "success")));
+              ok("Rehearse Release Manifest Build")
+            ' <<< "${jobs_json}" >/dev/null; then
+              echo "::error::Source run ${candidate_run} must be a completed rehearsal build run whose build job succeeded." >&2
+              return 1
+            fi
+          }
+
+          resolve_source_run "${SOURCE_RUN}"
+          echo "Using release rehearsal artefacts from run ${SOURCE_RUN}."
+
+          # Negative control: the guard must reject an ineligible source run.
+          # This consumer run is still in progress, so the same
+          # completed-status guard production applies must reject it.
+          if resolve_source_run "${GITHUB_RUN_ID}" >"${RUNNER_TEMP}/wrong-run.out" 2>"${RUNNER_TEMP}/wrong-run.err"; then
+            echo "::error::Wrong-run control failed: resolving this run ${GITHUB_RUN_ID} as a source unexpectedly succeeded."
+            exit 1
+          fi
+          # This run is necessarily in_progress while the step executes, so
+          # requiring the exact status proves the rejection came from the
+          # guard and not from a failed or empty API response.
+          grep -E "must be a completed build run; got status=in_progress" "${RUNNER_TEMP}/wrong-run.err" >/dev/null
+          echo "PASS: wrong source run ${GITHUB_RUN_ID} rejected by the completed-status guard (status=in_progress)."
+          echo "source_run=${SOURCE_RUN}" >> "${GITHUB_OUTPUT}"
+
+      # Production "Download release artefacts from the source run" step,
+      # reused verbatim with the rehearsal artefact names.
+      - name: Download release artefacts from the source run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ steps.manifest-source.outputs.source_run }}
+        run: |
+          set -euo pipefail
+          while IFS=: read -r name dir; do
+            [ -n "${name}" ] || continue
+            mkdir -p "${dir}"
+            gh run download "${SOURCE_RUN}" -n "${name}" -D "${dir}"
+          done <<'ARTEFACTS'
+          rehearsal-cli-binaries:artifacts/cli
+          rehearsal-release-manifest:artifacts/manifest
+          ARTEFACTS
+
+      # Production "Require detached release manifest signature" step, reused
+      # verbatim.
+      - name: Require detached release manifest signature
+        env:
+          MANIFEST_SIGNATURE: ${{ inputs.manifest_signature }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/manifest
+          if [ -n "${MANIFEST_SIGNATURE}" ]; then
+            printf '%s' "${MANIFEST_SIGNATURE}" | tr -d '[:space:]' | base64 -d > artifacts/manifest/release-manifest.sig
+          else
+            echo "::error::No detached manifest signature. Dispatch this workflow with source_run_id set to the completed rehearsal build run, manifest_signature set to the base64 Ed25519 signature over release-manifest.json, and signer_public_key set to the base64 PEM public key of the disposable signer (all from the source run log)."
+            exit 1
+          fi
+          signature_bytes="$(wc -c < artifacts/manifest/release-manifest.sig | tr -d '[:space:]')"
+          if [ "${signature_bytes}" != "64" ]; then
+            echo "::error::artifacts/manifest/release-manifest.sig must be exactly 64 bytes; got ${signature_bytes}."
+            exit 1
+          fi
+
+      # Production verifies against the committed release/signers.json; the
+      # rehearsal allowlist is rebuilt from the dispatch public key, which is
+      # public material.
+      - name: Rebuild rehearsal signers allowlist from the dispatch public key
+        env:
+          SIGNER_PUBLIC_KEY: ${{ inputs.signer_public_key }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNER_PUBLIC_KEY}" ]; then
+            echo "::error::No signer public key. Dispatch this workflow with signer_public_key set to the base64 PEM public key of the disposable signer from the source run log."
+            exit 1
+          fi
+          printf '%s' "${SIGNER_PUBLIC_KEY}" | tr -d '[:space:]' | base64 -d > rehearsal-signer.pub
+          fingerprint="$(openssl pkey -pubin -in rehearsal-signer.pub -outform DER | openssl dgst -sha256 -r | awk '{print $1}')"
+          jq -n --rawfile pem rehearsal-signer.pub --arg fp "${fingerprint}" \
+            '{schema: "atb.release.signers.v1", signers: [{key_id: "atb-rehearsal-disposable", public_key_pem: $pem, der_sha256: $fp}]}' \
+            > signers-rehearsal.json
+
+      # Production "Verify signed release manifest before publication" step,
+      # transcribed with two substitutions: production binds the version from
+      # the tag being published, while the rehearsal uses the version derived
+      # from the checked-out source, so the retrieved binary is only hashed as
+      # data and never executed; and the signers allowlist is the rebuilt
+      # rehearsal one.
+      - name: Verify retrieved artefacts against the signed manifest
+        id: verify
+        run: |
+          set -euo pipefail
+          args=(
+            --manifest artifacts/manifest/release-manifest.json
+            --signature artifacts/manifest/release-manifest.sig
+            --signers signers-rehearsal.json
+            --version "${REHEARSAL_VERSION}"
+            --commit "${GITHUB_SHA}"
+            --require-all-artefacts
+          )
+          artefacts=0
+          for path in artifacts/cli/*; do
+            [ -f "${path}" ] || continue
+            args+=(--artefact "$(basename "${path}")=${path}")
+            artefacts=$((artefacts + 1))
+          done
+          if [ "${artefacts}" -eq 0 ]; then
+            echo "::error::No release artefacts were downloaded to verify against the signed manifest."
+            exit 1
+          fi
+          /tmp/atb-release verify "${args[@]}"
+          manifest_sha256="$(sha256sum artifacts/manifest/release-manifest.json | awk '{print $1}')"
+          echo "manifest_sha256=${manifest_sha256}" >> "${GITHUB_OUTPUT}"
+
+      # Negative control: the same verification must reject a byte-modified
+      # artefact (scripts/rehearse-release-manifest.sh expects the same
+      # "size mismatch" failure for an appended byte).
+      - name: Reject a modified artefact
+        run: |
+          set -euo pipefail
+          tampered="${RUNNER_TEMP}/atb-linux-amd64.tampered"
+          cp artifacts/cli/atb-linux-amd64 "${tampered}"
+          printf '\n' >> "${tampered}"
+          args=(
+            --manifest artifacts/manifest/release-manifest.json
+            --signature artifacts/manifest/release-manifest.sig
+            --signers signers-rehearsal.json
+            --version "${REHEARSAL_VERSION}"
+            --commit "${GITHUB_SHA}"
+            --require-all-artefacts
+          )
+          for path in artifacts/cli/*; do
+            [ -f "${path}" ] || continue
+            target="${path}"
+            if [ "$(basename "${path}")" = "atb-linux-amd64" ]; then
+              target="${tampered}"
+            fi
+            args+=(--artefact "$(basename "${path}")=${target}")
+          done
+          status=0
+          /tmp/atb-release verify "${args[@]}" >"${RUNNER_TEMP}/tampered.out" 2>"${RUNNER_TEMP}/tampered.err" || status=$?
+          if [ "${status}" -ne 2 ]; then
+            echo "::error::Modified-artefact control failed: expected exit 2, got ${status}."
+            cat "${RUNNER_TEMP}/tampered.err" >&2 || true
+            exit 1
+          fi
+          grep -F "size mismatch" "${RUNNER_TEMP}/tampered.err" >/dev/null
+          echo "PASS: modified artefact rejected (exit 2, size mismatch)."
+
+      - name: Record rehearsal acceptance evidence
+        env:
+          SOURCE_RUN: ${{ steps.manifest-source.outputs.source_run }}
+          MANIFEST_SHA256: ${{ steps.verify.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Release rehearsal acceptance evidence"
+            echo "- Source build run id: ${SOURCE_RUN}"
+            echo "- Consumer verify run id: ${GITHUB_RUN_ID}"
+            echo "- Commit SHA: ${GITHUB_SHA}"
+            echo "- Ref (branch; production tag-push metadata is substituted): ${GITHUB_REF_NAME}"
+            echo "- Manifest SHA-256: ${MANIFEST_SHA256}"
+            echo "- Wrong-run guard: PASS (this run ${GITHUB_RUN_ID} was rejected while in progress)"
+            echo "- Modified artefact: PASS (rejected with size mismatch)"
+            echo "- Retrieved artefacts verified against the disposable-key signature: PASS"
+            echo "No release environment, registry credential, OIDC permission, or publication step ran."
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "Rehearsal consumer run ${GITHUB_RUN_ID} completed all checks."
