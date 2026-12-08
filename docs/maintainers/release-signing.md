@@ -68,10 +68,13 @@ verify against that value rather than trusting a freshly downloaded allowlist.
 The build job generates an unsigned canonical `release-manifest.json` from
 exactly the artefacts it will publish and uploads it as the `release-manifest`
 action artifact. The publish job requires a detached signature. It resolves
-the source run from `release_run_id` (defaulting to the current run), requires
-a completed `Release` push run at the same commit whose validate, build,
-verify, and gold-gate jobs succeeded, and downloads that run's artefacts and
-manifest. It verifies the signature, version, commit,
+the source run from the required `release_run_id`, which must name a completed
+`Release` push run for the same tag and commit whose validate, build, verify,
+and gold-gate jobs succeeded; the publisher never accepts its own run as the
+source, its eligibility checks run unconditionally, and the source run's
+`head_branch` must equal the release tag exactly, so absent, null, or empty
+branch metadata is rejected instead of skipping the check. It downloads that
+run's artefacts and manifest. It verifies the signature, version, commit,
 and every artefact hash before its first external write, the draft GitHub
 Release. PyPI and npm staging follow behind the same gate.
  The build job's GitHub Actions artifact uploads are CI storage for later
