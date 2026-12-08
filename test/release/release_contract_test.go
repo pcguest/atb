@@ -2,10 +2,14 @@
 package release_test
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1394,4 +1398,434 @@ func TestReleaseRehearsalConsumerNeverExecutesDownloadedArtefacts(t *testing.T) 
 	if deriveAt < 0 || downloadAt < 0 || verifyAt < 0 || deriveAt > downloadAt || deriveAt > verifyAt {
 		t.Error("the expected version is not derived from the checked-out source before the retrieved artefacts are downloaded or verified")
 	}
+}
+
+// The publish job must never treat its own workflow run as the source of
+// release artefacts. Before this guard, a dispatch whose release_run_id was
+// the publisher's own run ID skipped every eligibility check and would have
+// published artefacts from the dispatching run. The source must always be a
+// distinct, completed tag build run.
+func TestReleasePublishRejectsItsOwnRunAsSource(t *testing.T) {
+	release := readRepositoryFile(t, ".github/workflows/release.yml")
+	publishJob := workflowJobSection(t, release, "publish")
+	sourceStep := workflowStepSection(t, "release.yml", publishJob, "Resolve signed manifest source run")
+
+	// Accept the guard in any equivalent bracket/operator spelling so an
+	// honest rewrite does not break the contract.
+	guards := []string{
+		`if [ "${SOURCE_RUN}" = "${GITHUB_RUN_ID}" ]`,
+		`if [[ "${SOURCE_RUN}" = "${GITHUB_RUN_ID}" ]]`,
+		`if [ "${SOURCE_RUN}" == "${GITHUB_RUN_ID}" ]`,
+		`if [[ "${SOURCE_RUN}" == "${GITHUB_RUN_ID}" ]]`,
+		`if [ "${SOURCE_RUN}" -eq "${GITHUB_RUN_ID}" ]`,
+		`if [[ "${SOURCE_RUN}" -eq "${GITHUB_RUN_ID}" ]]`,
+	}
+	selfRejection := -1
+	for _, guard := range guards {
+		if index := strings.Index(sourceStep, guard); index >= 0 {
+			selfRejection = index
+			break
+		}
+	}
+	if selfRejection < 0 {
+		t.Error("source resolution does not reject a source run equal to the publishing run")
+	} else {
+		// A comment quoting the guard must not satisfy the contract.
+		lineStart := strings.LastIndex(sourceStep[:selfRejection], "\n") + 1
+		if !strings.HasPrefix(strings.TrimLeft(sourceStep[lineStart:], " "), "if ") {
+			t.Error("self-source rejection is quoted rather than executed")
+		}
+	}
+	if !strings.Contains(sourceStep, "not this publish run") {
+		t.Error("self-source rejection does not explain that release_run_id must not be the publish run")
+	}
+	// Any negation of the source run against the publishing run means the
+	// eligibility checks can still be skipped, whatever the spelling.
+	for _, conditional := range []string{
+		`!= "${GITHUB_RUN_ID}"`,
+		`-ne "${GITHUB_RUN_ID}"`,
+	} {
+		if strings.Contains(sourceStep, conditional) {
+			t.Errorf("source eligibility checks are still conditional on the source run differing from the publish run (%q)", conditional)
+		}
+	}
+	if strings.Contains(sourceStep, "${RELEASE_RUN_ID:-") {
+		t.Error("source run still defaults to the publishing run when release_run_id is empty")
+	}
+	firstAPI := strings.Index(sourceStep, "gh api")
+	if selfRejection < 0 || firstAPI < 0 || selfRejection > firstAPI {
+		t.Error("self-source rejection does not run before the first source-run API call")
+	}
+	// `echo "::error::"` only annotates; the step must also exit non-zero
+	// between the rejection and the first source-run API call.
+	if selfRejection >= 0 && firstAPI > selfRejection && !strings.Contains(sourceStep[selfRejection:firstAPI], "exit 1") {
+		t.Error("self-source rejection does not fail the step before the first source-run API call")
+	}
+
+	if strings.Contains(publishJob, "source_run == github.run_id") {
+		t.Error("publish job still downloads artefacts from its own run")
+	}
+	for _, required := range []string{
+		`"${SOURCE_BRANCH}" != "${GITHUB_REF_NAME}"`,
+		`"${HEAD_SHA}" != "${GITHUB_SHA}"`,
+		`"${STATUS}" != "completed"`,
+		`"${EVENT}" != "push"`,
+		".github/workflows/release.yml",
+		"/jobs",
+		`ok("Validate Release Inputs (Layers A/B/D)")`,
+		`ok("Build Release Artifacts (Layers A/B/D)")`,
+		`ok("Verify Release Artifacts (Layers A/B/D)")`,
+		`ok("Gold Release Gate (Layer C)")`,
+	} {
+		if !strings.Contains(publishJob, required) {
+			t.Errorf("publish job no longer verifies source eligibility marker %q", required)
+		}
+	}
+	if strings.Contains(publishJob, `"${RELEASE_RUN_ID:-`) {
+		t.Error("publish job still defaults release_run_id to the publishing run")
+	}
+
+	assertOrderedSteps(t, "release.yml", publishJob,
+		"Revalidate checked-out commit and tag before publication",
+		"Resolve signed manifest source run",
+		"Download release artefacts from the source run",
+		"Verify signed release manifest before publication",
+	)
+}
+
+// workflowRunScript returns the dedented `run: |` block for a named workflow
+// step. Tests execute the same shell the workflow executes instead of only
+// matching its source text.
+func workflowRunScript(t *testing.T, workflow, jobSection, stepName string) string {
+	t.Helper()
+	step := workflowStepSection(t, workflow, jobSection, stepName)
+	lines := strings.Split(step, "\n")
+	start := -1
+	baseIndent := 0
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " ")
+		if trimmed == "run: |" {
+			start = i + 1
+			baseIndent = (len(line) - len(trimmed)) + 2
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("%s step %q has no run block", workflow, stepName)
+	}
+	var script []string
+	for _, line := range lines[start:] {
+		if strings.TrimSpace(line) == "" {
+			script = append(script, "")
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if indent < baseIndent {
+			break
+		}
+		script = append(script, line[baseIndent:])
+	}
+	return strings.Join(script, "\n") + "\n"
+}
+
+// TestReleasePublishSourceResolutionExecutesMockedMetadata runs the production
+// "Resolve signed manifest source run" shell against a fake `gh`. The checks in
+// TestReleasePublishRejectsItsOwnRunAsSource are structural; this test proves
+// the same guard accepts one distinct, completed tag-push build with a matching
+// head_branch and rejects every ineligible source — including absent, null,
+// empty, or mismatched head_branch metadata — for the intended reason, before
+// any download.
+func TestReleasePublishSourceResolutionExecutesMockedMetadata(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the production source-resolution step is POSIX shell")
+	}
+	for _, tool := range []string{"bash", "jq"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is required to execute the production source-resolution step: %v", tool, err)
+		}
+	}
+
+	release := readRepositoryFile(t, ".github/workflows/release.yml")
+	publishJob := workflowJobSection(t, release, "publish")
+	script := workflowRunScript(t, "release.yml", publishJob, "Resolve signed manifest source run")
+	for _, marker := range []string{
+		`SOURCE_RUN="${RELEASE_RUN_ID}"`,
+		`if [ "${SOURCE_RUN}" = "${GITHUB_RUN_ID}" ]`,
+		`/jobs`,
+		`ok("Gold Release Gate (Layer C)")`,
+	} {
+		if !strings.Contains(script, marker) {
+			t.Fatalf("extracted source-resolution script is missing %q; refusing to execute an unrelated block", marker)
+		}
+	}
+
+	const (
+		publishRunID = "1000"
+		sourceRunID  = "4242"
+		commit       = "0123456789abcdef0123456789abcdef01234567"
+		wrongCommit  = "fedcba9876543210fedcba9876543210fedcba98"
+		tag          = "v9.9.9"
+	)
+	jobNames := []string{
+		"Validate Release Inputs (Layers A/B/D)",
+		"Build Release Artifacts (Layers A/B/D)",
+		"Verify Release Artifacts (Layers A/B/D)",
+		"Gold Release Gate (Layer C)",
+	}
+	makeRun := func(overrides map[string]any) map[string]any {
+		run := map[string]any{
+			"head_sha":    commit,
+			"status":      "completed",
+			"event":       "push",
+			"path":        ".github/workflows/release.yml",
+			"head_branch": tag,
+		}
+		for key, value := range overrides {
+			run[key] = value
+		}
+		return run
+	}
+	runWithoutHeadBranch := func() map[string]any {
+		run := makeRun(nil)
+		delete(run, "head_branch")
+		return run
+	}
+	makeJobs := func(failed string, drop string) []map[string]any {
+		jobs := make([]map[string]any, 0, len(jobNames))
+		for _, name := range jobNames {
+			if name == drop {
+				continue
+			}
+			conclusion := "success"
+			if name == failed {
+				conclusion = "failure"
+			}
+			jobs = append(jobs, map[string]any{"name": name, "conclusion": conclusion})
+		}
+		return jobs
+	}
+
+	binDir := t.TempDir()
+	ghPath := filepath.Join(binDir, "gh")
+	fakeGH := `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${FAKE_GH_LOG:?}"
+if [ "${1:-}" != "api" ]; then
+  echo "fake gh: unexpected invocation: $*" >&2
+  exit 1
+fi
+endpoint="${2:-}"
+case "${endpoint}" in
+  */actions/runs/*/jobs) printf '%s' "${FAKE_JOBS_JSON:?}" ;;
+  */actions/runs/*) printf '%s' "${FAKE_RUN_JSON:?}" ;;
+  *) echo "fake gh: unexpected endpoint: ${endpoint}" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(ghPath, []byte(fakeGH), 0o755); err != nil {
+		t.Fatalf("write fake gh: %v", err)
+	}
+	scriptPath := filepath.Join(binDir, "resolve-source-run.sh")
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write extracted source-resolution script: %v", err)
+	}
+
+	type sourceCase struct {
+		name         string
+		releaseRunID string
+		run          map[string]any
+		jobs         []map[string]any
+		wantError    string
+		wantAPICalls int
+	}
+	cases := []sourceCase{
+		{
+			name:         "valid distinct completed tag push",
+			releaseRunID: sourceRunID,
+			run:          makeRun(nil),
+			jobs:         makeJobs("", ""),
+			wantAPICalls: 2,
+		},
+		{
+			name:         "source run has no head_branch field",
+			releaseRunID: sourceRunID,
+			run:          runWithoutHeadBranch(),
+			jobs:         makeJobs("", ""),
+			wantError:    "has no head_branch",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source run head_branch is null",
+			releaseRunID: sourceRunID,
+			run:          makeRun(map[string]any{"head_branch": nil}),
+			jobs:         makeJobs("", ""),
+			wantError:    "has no head_branch",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source run head_branch is empty",
+			releaseRunID: sourceRunID,
+			run:          makeRun(map[string]any{"head_branch": ""}),
+			jobs:         makeJobs("", ""),
+			wantError:    "has no head_branch",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "missing source run",
+			releaseRunID: "",
+			wantError:    "must set release_run_id",
+			wantAPICalls: 0,
+		},
+		{
+			name:         "non-numeric source run",
+			releaseRunID: "not-a-run",
+			wantError:    "must be numeric",
+			wantAPICalls: 0,
+		},
+		{
+			name:         "publisher's own run as source",
+			releaseRunID: publishRunID,
+			wantError:    "not this publish run",
+			wantAPICalls: 0,
+		},
+		{
+			name:         "source event is not a tag push",
+			releaseRunID: sourceRunID,
+			run:          makeRun(map[string]any{"event": "workflow_dispatch"}),
+			jobs:         makeJobs("", ""),
+			wantError:    "must be a tag push run",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source built a different commit",
+			releaseRunID: sourceRunID,
+			run:          makeRun(map[string]any{"head_sha": wrongCommit}),
+			jobs:         makeJobs("", ""),
+			wantError:    "built " + wrongCommit,
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source run is for a different tag",
+			releaseRunID: sourceRunID,
+			run:          makeRun(map[string]any{"head_branch": "v0.0.1"}),
+			jobs:         makeJobs("", ""),
+			wantError:    "not tag '" + tag + "'",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source run was produced by another workflow",
+			releaseRunID: sourceRunID,
+			run:          makeRun(map[string]any{"path": ".github/workflows/other.yml"}),
+			jobs:         makeJobs("", ""),
+			wantError:    "was produced by .github/workflows/other.yml",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source build is incomplete",
+			releaseRunID: sourceRunID,
+			run:          makeRun(map[string]any{"status": "in_progress"}),
+			jobs:         makeJobs("", ""),
+			wantError:    "got status=in_progress",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "required job is missing",
+			releaseRunID: sourceRunID,
+			run:          makeRun(nil),
+			jobs:         makeJobs("", "Gold Release Gate (Layer C)"),
+			wantError:    "validate, build, verify, and gold-gate jobs succeeded",
+			wantAPICalls: 2,
+		},
+		{
+			name:         "required job failed",
+			releaseRunID: sourceRunID,
+			run:          makeRun(nil),
+			jobs:         makeJobs("Gold Release Gate (Layer C)", ""),
+			wantError:    "validate, build, verify, and gold-gate jobs succeeded",
+			wantAPICalls: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			outputPath := filepath.Join(workDir, "github-output")
+			logPath := filepath.Join(workDir, "gh-calls")
+			runJSON, err := json.Marshal(tc.run)
+			if err != nil {
+				t.Fatalf("marshal run metadata: %v", err)
+			}
+			jobsJSON, err := json.Marshal(map[string]any{"jobs": tc.jobs})
+			if err != nil {
+				t.Fatalf("marshal jobs metadata: %v", err)
+			}
+			env := []string{
+				"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"HOME=" + os.Getenv("HOME"),
+				"TMPDIR=" + os.TempDir(),
+				"LC_ALL=C",
+				"GITHUB_REPOSITORY=pcguest/atb",
+				"GITHUB_RUN_ID=" + publishRunID,
+				"GITHUB_REF_NAME=" + tag,
+				"GITHUB_SHA=" + commit,
+				"GITHUB_EVENT_NAME=workflow_dispatch",
+				"RELEASE_RUN_ID=" + tc.releaseRunID,
+				"GITHUB_OUTPUT=" + outputPath,
+				"FAKE_GH_LOG=" + logPath,
+				"FAKE_RUN_JSON=" + string(runJSON),
+				"FAKE_JOBS_JSON=" + string(jobsJSON),
+			}
+			cmd := exec.Command("bash", scriptPath)
+			cmd.Env = env
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err = cmd.Run()
+			combined := stdout.String() + stderr.String()
+
+			apiCalls := 0
+			if data, readErr := os.ReadFile(logPath); readErr == nil {
+				if calls := strings.TrimSpace(string(data)); calls != "" {
+					apiCalls = len(strings.Split(calls, "\n"))
+				}
+			} else if !errors.Is(readErr, os.ErrNotExist) {
+				t.Fatalf("read fake gh log: %v", readErr)
+			}
+			if apiCalls != tc.wantAPICalls {
+				t.Errorf("fake gh API calls = %d, want %d (log: %q)", apiCalls, tc.wantAPICalls, strings.TrimSpace(string(readFileOrEmpty(logPath))))
+			}
+
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatalf("valid source resolution failed: %v\n%s", err, combined)
+				}
+				output, readErr := os.ReadFile(outputPath)
+				if readErr != nil {
+					t.Fatalf("read GITHUB_OUTPUT: %v", readErr)
+				}
+				if got := strings.TrimSpace(string(output)); got != "source_run="+sourceRunID {
+					t.Errorf("GITHUB_OUTPUT = %q, want source_run=%s", got, sourceRunID)
+				}
+				return
+			}
+
+			if err == nil {
+				t.Fatalf("ineligible source was accepted; output=%q", combined)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("source rejection exited with %v, want status 1", err)
+			}
+			if !strings.Contains(combined, tc.wantError) {
+				t.Errorf("rejection output %q does not explain %q", combined, tc.wantError)
+			}
+		})
+	}
+}
+
+func readFileOrEmpty(name string) []byte {
+	data, err := os.ReadFile(name)
+	if err != nil {
+		return nil
+	}
+	return data
 }
