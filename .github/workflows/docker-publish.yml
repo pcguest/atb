@@ -262,14 +262,15 @@ jobs:
       - name: Build atb-release verifier
         run: go build -tags noembed -o /tmp/atb-release ./cmd/atb-release
 
-      # The signed manifest binds the release version, source commit, and release
-      # artefact hashes. The Docker image digest is created only after the push
-      # and is therefore not bound by this pre-write check.
-      - name: Download and verify the signed release manifest
+      # Validate the source run before fetching any of its job metadata or
+      # downloading its artifacts. A tag-push run reports the tag as its head
+      # branch, so the branch must be present and exactly the release tag.
+      # Absent, null, empty, or mismatched metadata fails closed instead of
+      # skipping the check, and a run for a different tag is rejected.
+      - name: Validate source run metadata
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_RUN_ID: ${{ inputs.release_run_id }}
-          MANIFEST_SIGNATURE: ${{ inputs.manifest_signature }}
           TAG: ${{ steps.release-tag.outputs.tag }}
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
@@ -288,7 +289,11 @@ jobs:
           # by the tag build path; the tag/commit revalidation and the manifest
           # signature bind the source, and this branch check is defence in depth.
           SOURCE_BRANCH="$(jq -r '.head_branch // ""' <<< "${RUN_JSON}")"
-          if [ -n "${SOURCE_BRANCH}" ] && [ "${SOURCE_BRANCH}" != "${TAG}" ]; then
+          if [ -z "${SOURCE_BRANCH}" ]; then
+            echo "::error::Source run ${RELEASE_RUN_ID} has no head_branch; cannot confirm it was triggered for tag '${TAG}'."
+            exit 1
+          fi
+          if [ "${SOURCE_BRANCH}" != "${TAG}" ]; then
             echo "::error::Source run ${RELEASE_RUN_ID} was triggered for '${SOURCE_BRANCH}', not tag '${TAG}'."
             exit 1
           fi
@@ -319,6 +324,22 @@ jobs:
             echo "::error::Source run ${RELEASE_RUN_ID} must be a completed build run whose validate, build, verify, and gold-gate jobs succeeded."
             exit 1
           fi
+          echo "Source run ${RELEASE_RUN_ID} is eligible for ${TAG} at ${EXPECTED_SHA}."
+
+      # The signed manifest binds the release version, source commit, and release
+      # artefact hashes. The Docker image digest is created only after the push
+      # and is therefore not bound by this pre-write check. Source eligibility
+      # and the exact-tag branch check already ran in the previous step, so this
+      # step only downloads and verifies.
+      - name: Download and verify the signed release manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          MANIFEST_SIGNATURE: ${{ inputs.manifest_signature }}
+          TAG: ${{ steps.release-tag.outputs.tag }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
           while IFS=: read -r name dir; do
             [ -n "${name}" ] || continue
             mkdir -p "${dir}"

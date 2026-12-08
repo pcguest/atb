@@ -1126,6 +1126,59 @@ func TestDockerPublishRequiresSignedManifestBeforeRegistryWrite(t *testing.T) {
 	}
 }
 
+// The Docker publisher must fail closed when the source run has no head_branch
+// or a head_branch that is not exactly the release tag. PR #112 made this check
+// exact in release.yml; Docker previously skipped it when the branch metadata
+// was absent, null, or empty. The gate must run before the source run's job
+// metadata is fetched and before any artefacts are downloaded.
+func TestDockerPublishRequiresExactSourceTagBeforeDownloads(t *testing.T) {
+	docker := readRepositoryFile(t, ".github/workflows/docker-publish.yml")
+	publishJob := workflowJobSection(t, docker, "publish")
+
+	validateStep := workflowStepSection(t, "docker-publish.yml", publishJob, "Validate source run metadata")
+	for _, required := range []string{
+		`SOURCE_BRANCH="$(jq -r '.head_branch // ""' <<< "${RUN_JSON}")"`,
+		`if [ -z "${SOURCE_BRANCH}" ]; then`,
+		`if [ "${SOURCE_BRANCH}" != "${TAG}" ]; then`,
+		`"${HEAD_SHA}" != "${EXPECTED_SHA}"`,
+		`"${STATUS}" != "completed"`,
+		`"${EVENT}" != "push"`,
+		".github/workflows/release.yml",
+		"/jobs",
+		`ok("Gold Release Gate (Layer C)")`,
+	} {
+		if !strings.Contains(validateStep, required) {
+			t.Errorf("source validation does not enforce %q", required)
+		}
+	}
+	if strings.Contains(validateStep, `[ -n "${SOURCE_BRANCH}" ]`) {
+		t.Error("source validation still skips the exact-tag check when head_branch is empty")
+	}
+	if strings.Contains(validateStep, "gh run download") {
+		t.Error("source validation downloads artefacts before completing the exact-tag check")
+	}
+
+	// The exact-tag rejection must precede the first job-metadata fetch, and no
+	// download may appear in the same step.
+	branchCheck := strings.Index(validateStep, `if [ -z "${SOURCE_BRANCH}" ]; then`)
+	jobsFetch := strings.Index(validateStep, "/jobs")
+	if branchCheck < 0 || jobsFetch < 0 || branchCheck > jobsFetch {
+		t.Error("exact-tag validation does not run before source job metadata is fetched")
+	}
+
+	downloadStep := workflowStepSection(t, "docker-publish.yml", publishJob, "Download and verify the signed release manifest")
+	if !strings.Contains(downloadStep, "gh run download") {
+		t.Error("manifest step does not download the source run artefacts")
+	}
+	if strings.Contains(downloadStep, "SOURCE_BRANCH") || strings.Contains(downloadStep, "/jobs") {
+		t.Error("manifest download step still re-checks source eligibility instead of relying on the exact-tag gate")
+	}
+	assertOrderedSteps(t, "docker-publish.yml", publishJob,
+		"Validate source run metadata",
+		"Download and verify the signed release manifest",
+	)
+}
+
 func TestReleaseSignersPinFounderKeyFingerprint(t *testing.T) {
 	signers, err := atbrelease.ParseSigners([]byte(readRepositoryFile(t, "release/signers.json")))
 	if err != nil {
@@ -1804,6 +1857,269 @@ esac
 				}
 				if got := strings.TrimSpace(string(output)); got != "source_run="+sourceRunID {
 					t.Errorf("GITHUB_OUTPUT = %q, want source_run=%s", got, sourceRunID)
+				}
+				return
+			}
+
+			if err == nil {
+				t.Fatalf("ineligible source was accepted; output=%q", combined)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("source rejection exited with %v, want status 1", err)
+			}
+			if !strings.Contains(combined, tc.wantError) {
+				t.Errorf("rejection output %q does not explain %q", combined, tc.wantError)
+			}
+		})
+	}
+}
+
+// TestDockerPublishSourceResolutionExecutesMockedMetadata runs the production
+// "Validate source run metadata" shell against a fake `gh`. The structural
+// checks above prove ordering; this test proves the guard accepts one completed
+// tag-push build whose head_branch is exactly the tag, and rejects absent,
+// null, empty, or mismatched head_branch metadata for the intended reason
+// before the source run's job metadata is fetched or any artefact is
+// downloaded. Downloads use a disposable directory that the step must not
+// touch.
+func TestDockerPublishSourceResolutionExecutesMockedMetadata(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the production source-validation step is POSIX shell")
+	}
+	for _, tool := range []string{"bash", "jq"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is required to execute the production source-validation step: %v", tool, err)
+		}
+	}
+
+	docker := readRepositoryFile(t, ".github/workflows/docker-publish.yml")
+	publishJob := workflowJobSection(t, docker, "publish")
+	script := workflowRunScript(t, "docker-publish.yml", publishJob, "Validate source run metadata")
+	for _, marker := range []string{
+		`if [ -z "${SOURCE_BRANCH}" ]; then`,
+		`if [ "${SOURCE_BRANCH}" != "${TAG}" ]; then`,
+		`/jobs`,
+		`ok("Gold Release Gate (Layer C)")`,
+	} {
+		if !strings.Contains(script, marker) {
+			t.Fatalf("extracted source-validation script is missing %q; refusing to execute an unrelated block", marker)
+		}
+	}
+
+	const (
+		sourceRunID = "4242"
+		commit      = "0123456789abcdef0123456789abcdef01234567"
+		wrongCommit = "fedcba9876543210fedcba9876543210fedcba98"
+		tag         = "v9.9.9"
+	)
+	jobNames := []string{
+		"Validate Release Inputs (Layers A/B/D)",
+		"Build Release Artifacts (Layers A/B/D)",
+		"Verify Release Artifacts (Layers A/B/D)",
+		"Gold Release Gate (Layer C)",
+	}
+	makeRun := func(overrides map[string]any) map[string]any {
+		run := map[string]any{
+			"head_sha":    commit,
+			"status":      "completed",
+			"event":       "push",
+			"path":        ".github/workflows/release.yml",
+			"head_branch": tag,
+		}
+		for key, value := range overrides {
+			run[key] = value
+		}
+		return run
+	}
+	runWithoutHeadBranch := func() map[string]any {
+		run := makeRun(nil)
+		delete(run, "head_branch")
+		return run
+	}
+	makeJobs := func(failed string) []map[string]any {
+		jobs := make([]map[string]any, 0, len(jobNames))
+		for _, name := range jobNames {
+			conclusion := "success"
+			if name == failed {
+				conclusion = "failure"
+			}
+			jobs = append(jobs, map[string]any{"name": name, "conclusion": conclusion})
+		}
+		return jobs
+	}
+
+	binDir := t.TempDir()
+	ghPath := filepath.Join(binDir, "gh")
+	fakeGH := `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${FAKE_GH_LOG:?}"
+if [ "${1:-}" != "api" ]; then
+  echo "fake gh: unexpected invocation: $*" >&2
+  exit 1
+fi
+endpoint="${2:-}"
+case "${endpoint}" in
+  */actions/runs/*/jobs) printf '%s' "${FAKE_JOBS_JSON:?}" ;;
+  */actions/runs/*) printf '%s' "${FAKE_RUN_JSON:?}" ;;
+  *) echo "fake gh: unexpected endpoint: ${endpoint}" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(ghPath, []byte(fakeGH), 0o755); err != nil {
+		t.Fatalf("write fake gh: %v", err)
+	}
+	scriptPath := filepath.Join(binDir, "validate-source-run.sh")
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write extracted source-validation script: %v", err)
+	}
+
+	type sourceCase struct {
+		name         string
+		run          map[string]any
+		jobs         []map[string]any
+		wantError    string
+		wantAPICalls int
+	}
+	cases := []sourceCase{
+		{
+			name:         "matching tag",
+			run:          makeRun(nil),
+			jobs:         makeJobs(""),
+			wantAPICalls: 2,
+		},
+		{
+			name:         "source run has no head_branch field",
+			run:          runWithoutHeadBranch(),
+			wantError:    "has no head_branch",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source run head_branch is null",
+			run:          makeRun(map[string]any{"head_branch": nil}),
+			wantError:    "has no head_branch",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source run head_branch is empty",
+			run:          makeRun(map[string]any{"head_branch": ""}),
+			wantError:    "has no head_branch",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source run is for a different tag",
+			run:          makeRun(map[string]any{"head_branch": "v0.0.1"}),
+			wantError:    "not tag '" + tag + "'",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source built a different commit",
+			run:          makeRun(map[string]any{"head_sha": wrongCommit}),
+			wantError:    "built " + wrongCommit,
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source build is incomplete",
+			run:          makeRun(map[string]any{"status": "in_progress"}),
+			wantError:    "got status=in_progress",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source event is not a tag push",
+			run:          makeRun(map[string]any{"event": "workflow_dispatch"}),
+			wantError:    "must be a tag push run",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "source run was produced by another workflow",
+			run:          makeRun(map[string]any{"path": ".github/workflows/other.yml"}),
+			wantError:    "was produced by .github/workflows/other.yml",
+			wantAPICalls: 1,
+		},
+		{
+			name:         "required job failed",
+			run:          makeRun(nil),
+			jobs:         makeJobs("Gold Release Gate (Layer C)"),
+			wantError:    "validate, build, verify, and gold-gate jobs succeeded",
+			wantAPICalls: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			// Disposable downloaded artefacts: the validation step must not read,
+			// write, or delete them, and must never invoke `gh run download`.
+			artefactDir := filepath.Join(workDir, "artifacts", "manifest")
+			if err := os.MkdirAll(artefactDir, 0o755); err != nil {
+				t.Fatalf("create disposable artefact directory: %v", err)
+			}
+			sentinel := filepath.Join(artefactDir, "release-manifest.json")
+			if err := os.WriteFile(sentinel, []byte("disposable"), 0o644); err != nil {
+				t.Fatalf("write disposable artefact: %v", err)
+			}
+
+			outputPath := filepath.Join(workDir, "github-output")
+			logPath := filepath.Join(workDir, "gh-calls")
+			runJSON, err := json.Marshal(tc.run)
+			if err != nil {
+				t.Fatalf("marshal run metadata: %v", err)
+			}
+			jobsJSON, err := json.Marshal(map[string]any{"jobs": tc.jobs})
+			if err != nil {
+				t.Fatalf("marshal jobs metadata: %v", err)
+			}
+			env := []string{
+				"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"HOME=" + os.Getenv("HOME"),
+				"TMPDIR=" + os.TempDir(),
+				"LC_ALL=C",
+				"GITHUB_REPOSITORY=pcguest/atb",
+				"GITHUB_RUN_ID=1000",
+				"GITHUB_REF_NAME=" + tag,
+				"GITHUB_SHA=" + commit,
+				"GITHUB_EVENT_NAME=workflow_dispatch",
+				"RELEASE_RUN_ID=" + sourceRunID,
+				"GITHUB_OUTPUT=" + outputPath,
+				"FAKE_GH_LOG=" + logPath,
+				"FAKE_RUN_JSON=" + string(runJSON),
+				"FAKE_JOBS_JSON=" + string(jobsJSON),
+				"TAG=" + tag,
+				"EXPECTED_SHA=" + commit,
+			}
+			cmd := exec.Command("bash", scriptPath)
+			cmd.Dir = workDir
+			cmd.Env = env
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err = cmd.Run()
+			combined := stdout.String() + stderr.String()
+
+			logData := strings.TrimSpace(string(readFileOrEmpty(logPath)))
+			apiCalls, downloadCalls := 0, 0
+			if logData != "" {
+				for _, call := range strings.Split(logData, "\n") {
+					switch {
+					case strings.HasPrefix(call, "api "):
+						apiCalls++
+					case strings.HasPrefix(call, "run download"):
+						downloadCalls++
+					}
+				}
+			}
+			if apiCalls != tc.wantAPICalls {
+				t.Errorf("fake gh API calls = %d, want %d (log: %q)", apiCalls, tc.wantAPICalls, logData)
+			}
+			if downloadCalls != 0 {
+				t.Errorf("source validation downloaded %d artefacts (log: %q)", downloadCalls, logData)
+			}
+			if data, readErr := os.ReadFile(sentinel); readErr != nil || string(data) != "disposable" {
+				t.Errorf("source validation modified a disposable artefact: %v", readErr)
+			}
+
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatalf("valid source validation failed: %v\n%s", err, combined)
 				}
 				return
 			}
