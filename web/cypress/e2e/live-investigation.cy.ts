@@ -125,11 +125,10 @@ describe("ATB investigation against the embedded server", () => {
       cy.get('select[aria-label="Theme"]').select(theme);
       cy.get("html").should("have.attr", "data-theme", theme);
       cy.get('section[aria-label="Evidence status"]')
-        .contains("Hash chain verified")
+        .contains("span.inline-flex", "Hash chain verified")
         .should("be.visible")
-        .find("svg")
-        .should("have.attr", "aria-hidden", "true")
-        .and("have.class", "lucide-circle-check");
+        .find("svg.lucide-circle-check")
+        .should("have.attr", "aria-hidden", "true");
       cy.checkA11yStrict('section[aria-label="Evidence status"]');
       cy.screenshot(`evidence-status-${theme}`, { capture: "viewport" });
     }
