@@ -576,10 +576,17 @@ func TestRegisterDashboardRoutes(t *testing.T) {
 		{path: "/view/", status: http.StatusOK, body: "view"},
 		{path: "/workspace/", status: http.StatusOK, body: "workspace"},
 		{path: "/sessions/", status: http.StatusOK, body: "sessions"},
+		{path: "/view", status: http.StatusTemporaryRedirect, location: "/view/"},
+		{path: "/workspace", status: http.StatusTemporaryRedirect, location: "/workspace/"},
+		{path: "/sessions", status: http.StatusTemporaryRedirect, location: "/sessions/"},
+		{path: "/", status: http.StatusTemporaryRedirect, location: "/view/"},
 		{path: "/view?surface=timeline", status: http.StatusTemporaryRedirect, location: "/view/?surface=timeline"},
 		{path: "/workspace?bundle_path=%2Ftmp%2Fa.atb", status: http.StatusTemporaryRedirect, location: "/workspace/?bundle_path=%2Ftmp%2Fa.atb"},
 		{path: "/sessions?session_id=s1", status: http.StatusTemporaryRedirect, location: "/sessions/?session_id=s1"},
+		{path: "/view?next=https%3A%2F%2Fevil.example", status: http.StatusTemporaryRedirect, location: "/view/?next=https%3A%2F%2Fevil.example"},
+		{path: "/workspace?bundle_path=%2Ftmp%2Fa.atb&next=%2F%2Fevil.example", status: http.StatusTemporaryRedirect, location: "/workspace/?bundle_path=%2Ftmp%2Fa.atb&next=%2F%2Fevil.example"},
 		{path: "/?surface=timeline&seq=2", status: http.StatusTemporaryRedirect, location: "/view/?surface=timeline&seq=2"},
+		{path: "/?next=%2F%2Fevil.example", status: http.StatusTemporaryRedirect, location: "/view/?next=%2F%2Fevil.example"},
 		{path: "/v1/workspace/bundles", status: http.StatusNotFound},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
@@ -590,6 +597,15 @@ func TestRegisterDashboardRoutes(t *testing.T) {
 		}
 		if tc.location != "" && rr.Header().Get("Location") != tc.location {
 			t.Fatalf("%s location=%q want=%q", tc.path, rr.Header().Get("Location"), tc.location)
+		}
+		if tc.status == http.StatusTemporaryRedirect {
+			location, err := url.Parse(rr.Header().Get("Location"))
+			if err != nil {
+				t.Fatalf("%s location parse: %v", tc.path, err)
+			}
+			if location.IsAbs() || location.Host != "" {
+				t.Fatalf("%s redirect must stay same-origin, got %q", tc.path, location.String())
+			}
 		}
 		if tc.body != "" && !strings.Contains(rr.Body.String(), tc.body) {
 			t.Fatalf("%s body=%q want contains %q", tc.path, rr.Body.String(), tc.body)

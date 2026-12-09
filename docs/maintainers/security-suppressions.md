@@ -17,7 +17,7 @@ gosec $(go list -f '{{.Dir}}' ./... | grep -v '/node_modules/')
 
 | Rules | Scope | Why the exception is valid | Required control |
 | --- | --- | --- | --- |
-| `G304`, `G703` | Local bundle, config, key, ledger, archive, export, and identity paths | Reading or writing the operator-selected local path is the command's explicit contract; it is not a remotely supplied server path. | Paths are cleaned or derived from fixed names, sensitive output uses owner-only modes, and callers validate bundle/config semantics. |
+| `G304`, `G703` | Local bundle, config, key, ledger, archive, export, and identity paths | Reading or writing the operator-selected local path is the command's explicit contract; it is not a remotely supplied server path. | Paths are cleaned or derived from fixed names, except explicit release-tool inputs, which are opened as supplied so OS resolution including symlinks is preserved; sensitive output uses owner-only modes, and callers validate bundle/config semantics. |
 | `G301`, `G306` | Directory and file creation | Gosec's generic mode recommendation is stricter or mismatched for these local artefacts. | Directories use `0750`; private/config/bundle files use `0600`. |
 | `G107` | RFC 3161 timestamp endpoint | Remote TSA access is an explicit feature. | URL validation permits only credential-free HTTP(S), and response time/size are bounded. |
 | `G204` | `capture run` and local browser launch | Executing the operator's command is the purpose of `capture run`; viewer launch selects a fixed platform binary. | Capture arguments are passed without a shell; browser URLs are restricted to loopback HTTP(S). |
@@ -28,6 +28,7 @@ gosec $(go list -f '{{.Dir}}' ./... | grep -v '/node_modules/')
 
 - CLI boundary: `cmd/atb/{anchor,archive,capture,compliance,config,decrypt,encrypt,export,incident,keygen,main,push,sign,verify,view}.go`
 - Bundle and storage boundary: `internal/{anchor,archive,bundle,compliancepack,incident,push,verify}`
+- Release tooling: `cmd/atb-release/main.go`, `internal/release/manifest.go` — opens only explicit operator/CI-supplied local manifest, signature, signers, and artefact paths as given, without `filepath.Clean`, preserving OS resolution including symlinks; manifest/signature/signers reads are size-bounded.
 - Local services and identity: `internal/{agent,identity,proxy}`
 - Public custody handoff: `pkg/custody/export.go`
 - Tests: `cmd/atb/{customer_handoff_workflow,lock_contention_unix}_test.go`

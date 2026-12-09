@@ -495,19 +495,16 @@ func registerDashboardRoutes(mux *http.ServeMux, dashboardFS http.FileSystem) {
 	for _, route := range []string{"/view", "/workspace", "/sessions"} {
 		mux.Handle(route+"/", static)
 		mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
-			target := r.URL.Path + "/"
-			if r.URL.RawQuery != "" {
-				target += "?" + r.URL.RawQuery
-			}
-			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+			// The URL Path is fixed to this same-origin route; only RawQuery
+			// comes from the request, so RequestURI cannot add a scheme or host.
+			target := url.URL{Path: route + "/", RawQuery: r.URL.RawQuery}
+			http.Redirect(w, r, target.RequestURI(), http.StatusTemporaryRedirect)
 		})
 	}
 	mux.HandleFunc("/{$}", func(w http.ResponseWriter, r *http.Request) {
-		target := "/view/"
-		if r.URL.RawQuery != "" {
-			target += "?" + r.URL.RawQuery
-		}
-		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+		// The URL Path is fixed to the same-origin /view/ route.
+		target := url.URL{Path: "/view/", RawQuery: r.URL.RawQuery}
+		http.Redirect(w, r, target.RequestURI(), http.StatusTemporaryRedirect)
 	})
 }
 
