@@ -169,12 +169,10 @@ func writeFileAtomic(path string, data []byte) error {
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
+		return errors.Join(err, tmp.Close())
 	}
 	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
-		return err
+		return errors.Join(err, tmp.Close())
 	}
 	if err := tmp.Close(); err != nil {
 		return err
@@ -266,7 +264,7 @@ func verifyFiles(manifestPath, signaturePath, signersPath string, opts release.V
 }
 
 func readFileLimited(path string, limit int64) ([]byte, error) {
-	file, err := os.Open(path)
+	file, err := os.Open(path) // #nosec G304 -- explicit local manifest, signature, or signers path; the OS resolves the supplied path, including symlinks, and reads are bounded by limit.
 	if err != nil {
 		return nil, err
 	}

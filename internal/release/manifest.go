@@ -353,7 +353,7 @@ func validateArtefactName(name string) error {
 }
 
 func hashFile(path string) (string, int64, error) {
-	file, err := os.Open(path)
+	file, err := os.Open(path) // #nosec G304 -- explicit operator-selected local artefact path; the OS resolves the supplied path, including symlinks, and the manifest hashes exactly the file it is given.
 	if err != nil {
 		return "", 0, err
 	}
