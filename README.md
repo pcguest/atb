@@ -44,16 +44,19 @@ Choose an installation route:
 | `go install` | Yes, for the module version Go resolves | Install-guidance page only; no embedded investigation UI |
 | Source checkout + `make build` | Yes | Experimental embedded UI; implemented, manual accessibility acceptance not run |
 
-As of **2026-12-10**, the latest published [GitHub release](https://github.com/pcguest/atb/releases/latest),
+Manual check against the linked release and registry pages on **2026-12-11**
+(not an independent audit; registry state can change): the latest published
+[GitHub release](https://github.com/pcguest/atb/releases/latest),
 [Python SDK](https://pypi.org/project/atb-sdk/) and
 [TypeScript SDK](https://www.npmjs.com/package/@pcguest/atb-sdk) are **1.18.1**.
-The `v2.0.0` tag exists at `fb0c7b6235b3589eca1d75ccff4177dbc353fa8e`, but its
-tag-triggered Release run failed the Gold Release Gate (Layer C), and no 2.0.0
-registry publication is recorded. The current source reports **2.0.1**,
-prepared to supersede it; a tag is source availability, not registry
-publication. SDK packages are libraries, not the full Go CLI or viewer. Hosted
-CI, remote tag state and registry publication are not independently verified by
-this page; check them separately before treating this page as release evidence.
+The `v2.0.0` tag exists at `fb0c7b6235b3589eca1d75ccff4177dbc353fa8e`; the
+[CHANGELOG release record](CHANGELOG.md) reports that its tag-triggered Release
+run failed the Gold Release Gate (Layer C), and no 2.0.0 registry publication is
+recorded. The current source reports **2.0.1**, prepared to supersede it; a tag
+is source availability, not registry publication. SDK packages are libraries,
+not the full Go CLI or viewer. Hosted CI, remote tag state and registry
+publication are not independently verified by this page; check them separately
+before treating this page as release evidence.
 
 Install the pinned CLI code revision without the embedded UI:
 

@@ -264,18 +264,21 @@ Each location must be updated manually. `scripts/check-versions.sh` uses
 the latest git tag as the release source of truth and checks the tracked
 version locations against it.
 
+Use the portable `sed -i.bak ... && rm -f ...bak` form shown below. Bare
+`sed -i ''` is BSD/macOS-only and fails on GNU/Linux.
+
 ### Go CLI
 
 ```bash
-sed -i '' 's/version\s*= "<OLD>"/version          = "<NEW>"/' cmd/atb/main.go
+sed -i.bak 's/version[[:space:]]*= "<OLD>"/version         = "<NEW>"/' cmd/atb/main.go && rm -f cmd/atb/main.go.bak
 go build ./...   # confirm it compiles
 ```
 
 ### Python SDK
 
 ```bash
-sed -i '' 's/^version = "<OLD>"/version = "<NEW>"/' sdk/python/pyproject.toml
-sed -i '' 's/__version__ = "<OLD>"/__version__ = "<NEW>"/' sdk/python/atb/__init__.py
+sed -i.bak 's/^version = "<OLD>"/version = "<NEW>"/' sdk/python/pyproject.toml && rm -f sdk/python/pyproject.toml.bak
+sed -i.bak 's/__version__ = "<OLD>"/__version__ = "<NEW>"/' sdk/python/atb/__init__.py && rm -f sdk/python/atb/__init__.py.bak
 ```
 
 ### TypeScript SDK
@@ -284,7 +287,7 @@ sed -i '' 's/__version__ = "<OLD>"/__version__ = "<NEW>"/' sdk/python/atb/__init
 cd sdk/typescript
 npm version <NEW> --no-git-tag-version
 npm install --package-lock-only   # updates package-lock.json without touching node_modules
-sed -i '' 's/^export const SDK_VERSION = "<OLD>";/export const SDK_VERSION = "<NEW>";/' src/index.ts
+sed -i.bak 's/^export const SDK_VERSION = "<OLD>";/export const SDK_VERSION = "<NEW>";/' src/index.ts && rm -f src/index.ts.bak
 cd ../..
 ```
 
@@ -311,8 +314,8 @@ ATB_SKIP_TAG_CHECK=1 bash scripts/check-versions.sh   # must exit 0
 ## 3. README badge
 
 ```bash
-sed -i '' 's/release-v<OLD>-blue/release-v<NEW>-blue/' README.md
-sed -i '' "s/Source version: \[\`v<OLD>\`\]/Source version: [\`v<NEW>\`]/" README.md
+sed -i.bak 's/release-v<OLD>-blue/release-v<NEW>-blue/' README.md && rm -f README.md.bak
+sed -i.bak "s/Source version: \[\`v<OLD>\`\]/Source version: [\`v<NEW>\`]/" README.md && rm -f README.md.bak
 ```
 
 ## 4. Run all test suites
