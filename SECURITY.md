@@ -8,10 +8,17 @@ model and control boundaries, see
 
 Security fixes are shipped on the current release tag only.
 
+The table below is the post-tag support policy for the release being prepared.
+Until `v2.0.1` is tagged, `v1.18.1` remains the latest published release and is
+the supported release; after tagging, the table applies.
+
 | Version | Supported |
 | --- | --- |
-| `v2.0.0` | Yes |
-| `v1.18.1` and older | No |
+| `v2.0.1` | Yes |
+| `v2.0.0` and older | No |
+
+`v2.0.0` was tagged but its tag-triggered Gold Release Gate failed, so it was
+not published; `v2.0.1` supersedes it.
 
 ## Reporting a vulnerability
 

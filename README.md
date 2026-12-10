@@ -1,6 +1,6 @@
 # ATB: portable evidence for AI-agent incidents
 
-Source version: [`v2.0.0`](CHANGELOG.md) (unreleased; not a publication claim).
+Source version: [`v2.0.1`](CHANGELOG.md) (unreleased source candidate; not a publication claim).
 
 [![CI](https://github.com/pcguest/atb/actions/workflows/ci.yml/badge.svg)](https://github.com/pcguest/atb/actions/workflows/ci.yml)
 [![Go version](https://img.shields.io/badge/go-1.26.11-blue)](https://go.dev/)
@@ -44,14 +44,19 @@ Choose an installation route:
 | `go install` | Yes, for the module version Go resolves | Install-guidance page only; no embedded investigation UI |
 | Source checkout + `make build` | Yes | Experimental embedded UI; implemented, manual accessibility acceptance not run |
 
-As of **2026-11-08**, the latest [GitHub release](https://github.com/pcguest/atb/releases/latest),
+Manual check against the linked release and registry pages on **2026-12-11**
+(not an independent audit; registry state can change): the latest published
+[GitHub release](https://github.com/pcguest/atb/releases/latest),
 [Python SDK](https://pypi.org/project/atb-sdk/) and
 [TypeScript SDK](https://www.npmjs.com/package/@pcguest/atb-sdk) are **1.18.1**.
-The current source reports **2.0.0**; no 2.0.0 tag or SDK publication is
-recorded at that checkpoint. SDK packages are libraries, not the full Go CLI
-or viewer. Hosted CI, remote tag state and registry publication are not
-independently verified by this page; check them separately before treating
-this page as release evidence.
+The `v2.0.0` tag exists at `fb0c7b6235b3589eca1d75ccff4177dbc353fa8e`; the
+[CHANGELOG release record](CHANGELOG.md) reports that its tag-triggered Release
+run failed the Gold Release Gate (Layer C), and no 2.0.0 registry publication is
+recorded. The current source reports **2.0.1**, prepared to supersede it; a tag
+is source availability, not registry publication. SDK packages are libraries,
+not the full Go CLI or viewer. Hosted CI, remote tag state and registry
+publication are not independently verified by this page; check them separately
+before treating this page as release evidence.
 
 Install the pinned CLI code revision without the embedded UI:
 
@@ -66,7 +71,8 @@ go version -m "$atb_install_dir/atb"
 The module version at this checkpoint for that commit is
 `v2.0.0-20261109054510-07ec8ba793a5`,
 commit `07ec8ba793a5f0cf5ca99a95e7e280131b6863b4`. `atb version` still prints
-`2.0.0` from the source string. That string is not a published release.
+`2.0.0` from the pinned source string. That pinned string is not a published
+release.
 `go install github.com/pcguest/atb/v2/cmd/atb@latest` remains the unpinned
 module query. It follows [Go’s version-selection rules](https://go.dev/ref/mod#version-queries)
 and is not a reproducible pin; it may resolve to a different pseudo-version as

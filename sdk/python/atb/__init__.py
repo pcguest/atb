@@ -136,7 +136,7 @@ except ModuleNotFoundError as exc:
         ) from _encrypt_import_error
 
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 __all__ = [
     "Bundle",
     "BundleResourceLimitError",

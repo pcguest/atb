@@ -264,18 +264,21 @@ Each location must be updated manually. `scripts/check-versions.sh` uses
 the latest git tag as the release source of truth and checks the tracked
 version locations against it.
 
+Use the portable `sed -i.bak ... && rm -f ...bak` form shown below. Bare
+`sed -i ''` is BSD/macOS-only and fails on GNU/Linux.
+
 ### Go CLI
 
 ```bash
-sed -i '' 's/version\s*= "<OLD>"/version          = "<NEW>"/' cmd/atb/main.go
+sed -i.bak 's/version[[:space:]]*= "<OLD>"/version         = "<NEW>"/' cmd/atb/main.go && rm -f cmd/atb/main.go.bak
 go build ./...   # confirm it compiles
 ```
 
 ### Python SDK
 
 ```bash
-sed -i '' 's/^version = "<OLD>"/version = "<NEW>"/' sdk/python/pyproject.toml
-sed -i '' 's/__version__ = "<OLD>"/__version__ = "<NEW>"/' sdk/python/atb/__init__.py
+sed -i.bak 's/^version = "<OLD>"/version = "<NEW>"/' sdk/python/pyproject.toml && rm -f sdk/python/pyproject.toml.bak
+sed -i.bak 's/__version__ = "<OLD>"/__version__ = "<NEW>"/' sdk/python/atb/__init__.py && rm -f sdk/python/atb/__init__.py.bak
 ```
 
 ### TypeScript SDK
@@ -284,6 +287,7 @@ sed -i '' 's/__version__ = "<OLD>"/__version__ = "<NEW>"/' sdk/python/atb/__init
 cd sdk/typescript
 npm version <NEW> --no-git-tag-version
 npm install --package-lock-only   # updates package-lock.json without touching node_modules
+sed -i.bak 's/^export const SDK_VERSION = "<OLD>";/export const SDK_VERSION = "<NEW>";/' src/index.ts && rm -f src/index.ts.bak
 cd ../..
 ```
 
@@ -296,6 +300,11 @@ npm install --package-lock-only
 cd ..
 ```
 
+### Security policy
+
+Update the supported-version table in `SECURITY.md` so `<NEW>` is the first
+`Yes` row and the superseded line is `No`.
+
 ### Verify agreement
 
 ```bash
@@ -305,8 +314,8 @@ ATB_SKIP_TAG_CHECK=1 bash scripts/check-versions.sh   # must exit 0
 ## 3. README badge
 
 ```bash
-sed -i '' 's/release-v<OLD>-blue/release-v<NEW>-blue/' README.md
-sed -i '' "s/Source version: \[\`v<OLD>\`\]/Source version: [\`v<NEW>\`]/" README.md
+sed -i.bak 's/release-v<OLD>-blue/release-v<NEW>-blue/' README.md && rm -f README.md.bak
+sed -i.bak "s/Source version: \[\`v<OLD>\`\]/Source version: [\`v<NEW>\`]/" README.md && rm -f README.md.bak
 ```
 
 ## 4. Run all test suites
@@ -347,11 +356,14 @@ git commit -m "chore(changelog): write v<NEW> block"
 
 git add cmd/atb/main.go sdk/python/pyproject.toml sdk/python/atb/__init__.py \
         sdk/typescript/package.json sdk/typescript/package-lock.json \
-        web/package.json web/package-lock.json
+        sdk/typescript/src/index.ts web/package.json web/package-lock.json
 git commit -m "chore(release): bump version strings to <NEW>"
 
-git add README.md
-git commit -m "docs(readme): bump badge and current release to v<NEW>"
+git add README.md SECURITY.md
+git commit -m "docs(release): bump badge, supported version and docs to v<NEW>"
+
+# Stage any other files changed by this release explicitly (for example docs/).
+# Do not use `git add -A`: .venv-release/ is not ignored.
 
 git push -u origin release/v<NEW>
 

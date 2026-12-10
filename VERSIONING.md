@@ -137,7 +137,7 @@ The `acquisition` envelope is therefore not covered by the additive Capture v1 l
 | `v1.0.x` – `v1.1.1`          | `1`                       | `1`                                        |
 | `v1.1.2` – `v1.9.x`          | `1`                       | `1` (post-v1.1.2 float profile)            |
 | `v1.10.x` – `v1.16.x`        | `1`, `2`                  | `1` (default; `2` opt-in via `--manifest-version 2`) |
-| post-`v1.16.0` (unreleased)  | `1`, `2`, `3`             | `1` (default); `3` written by `atb import chatlog`/`otel` |
+| `v1.17.0` – `v2.0.x`         | `1`, `2`, `3`             | `1` (default); `3` written by `atb import chatlog`/`otel` |
 
 Notes:
 

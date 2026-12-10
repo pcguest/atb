@@ -33,7 +33,7 @@
  */
 
 /** Current SDK package version. */
-export const SDK_VERSION = "2.0.0";
+export const SDK_VERSION = "2.0.1";
 
 /**
  * @returns SDK version and hash-chain algorithm metadata.
