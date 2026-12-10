@@ -114,6 +114,26 @@ describe("ATB investigation against the embedded server", () => {
     }
   });
 
+  it("passes the strict accessibility audit on Evidence status in both themes with live data", () => {
+    cy.env<{ MOCK_API: boolean | string }>(["MOCK_API"]).then(({ MOCK_API }) => {
+      expect(String(MOCK_API)).not.to.equal("true");
+    });
+    expect(integrityValid, "this accessibility regression requires a valid fixture").to.equal(true);
+    cy.get('nav[aria-label="Investigation"]').contains("button", "Evidence status").click();
+    cy.get('section[aria-label="Evidence status"]').should("be.visible");
+    for (const theme of ["light", "dark"] as const) {
+      cy.get('select[aria-label="Theme"]').select(theme);
+      cy.get("html").should("have.attr", "data-theme", theme);
+      cy.get('section[aria-label="Evidence status"]')
+        .contains("span.inline-flex", "Hash chain verified")
+        .should("be.visible")
+        .find("svg.lucide-circle-check")
+        .should("have.attr", "aria-hidden", "true");
+      cy.checkA11yStrict('section[aria-label="Evidence status"]');
+      cy.screenshot(`evidence-status-${theme}`, { capture: "viewport" });
+    }
+  });
+
   it("keeps navigation and workspace within desktop viewports", () => {
     if (!integrityValid) {
       cy.viewport(900, 900);

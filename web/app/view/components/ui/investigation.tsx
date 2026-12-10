@@ -8,10 +8,24 @@ import { cn } from "@/lib/utils";
 export type StatusTone = "verified" | "warning" | "danger" | "unknown";
 
 const statusStyles: Record<StatusTone, string> = {
-  verified: "border-verified/35 bg-verified/10 text-verified",
-  warning: "border-warning/35 bg-warning/10 text-warning",
-  danger: "border-danger/35 bg-danger/10 text-danger",
-  unknown: "border-border bg-muted/45 text-muted-foreground",
+  verified: "border-verified/35 bg-verified/5",
+  warning: "border-warning/35 bg-warning/10",
+  danger: "border-danger/35 bg-danger/10",
+  unknown: "border-border bg-muted/45",
+};
+
+const statusLabelStyles: Record<StatusTone, string> = {
+  verified: "text-foreground",
+  warning: "text-warning",
+  danger: "text-danger",
+  unknown: "text-muted-foreground",
+};
+
+const statusIconStyles: Record<StatusTone, string> = {
+  verified: "text-verified",
+  warning: "text-warning",
+  danger: "text-danger",
+  unknown: "text-muted-foreground",
 };
 
 export function StatusBadge({
@@ -32,8 +46,8 @@ export function StatusBadge({
         className,
       )}
     >
-      <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-      {children}
+      <Icon className={cn("h-3.5 w-3.5 shrink-0", statusIconStyles[tone])} aria-hidden="true" />
+      <span className={statusLabelStyles[tone]}>{children}</span>
     </span>
   );
 }

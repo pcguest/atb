@@ -12,13 +12,22 @@ describe("investigation state primitives", () => {
   });
 
   it.each([
-    ["verified", "Verified", "text-verified"],
+    ["verified", "Verified", "text-foreground"],
     ["warning", "Inconclusive", "text-warning"],
     ["danger", "Failed", "text-danger"],
     ["unknown", "Untrusted", "text-muted-foreground"],
   ] as const)("renders the %s semantic state", (tone, label, className) => {
     render(<StatusBadge tone={tone}>{label}</StatusBadge>);
     expect(screen.getByText(label)).toHaveClass(className);
+  });
+
+  it("keeps verified status on the icon, border and tint while using foreground text", () => {
+    const { container } = render(<StatusBadge tone="verified">Verified</StatusBadge>);
+    const badge = container.firstElementChild as HTMLElement;
+
+    expect(badge).toHaveClass("border-verified/35", "bg-verified/5");
+    expect(badge.querySelector("svg")).toHaveClass("text-verified");
+    expect(screen.getByText("Verified")).toHaveClass("text-foreground");
   });
 
   it("gives loading, empty, and error states distinct semantics", () => {
