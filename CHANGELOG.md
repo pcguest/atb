@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- No unreleased changes. -->
 
+## [v2.0.1] - 2026-12-10
+
+### Fixed
+- Viewer Evidence status now uses foreground text for the verified-badge label while keeping the verified tone on the icon, border and background tint, so the label meets the WCAG colour-contrast threshold enforced by the accessibility checks in both light and dark themes. Added unit coverage and live Firefox Cypress checks in both themes. The remediation merged as PR #120 (`6efbf99c22e0889ecab570098282f9a7198f59f4`, head `d6c58a1a77ab17e5732f064faa26055c91143fc5`), and its hosted Gold Release Gate passed as the `Gold Release Gate (Layer C)` job in run [48215068824](https://github.com/pcguest/atb/actions/runs/48215068824).
+
+### Release
+- **`v2.0.0` is superseded.** The historical tag remains at `fb0c7b6235b3589eca1d75ccff4177dbc353fa8e`. Its tag-triggered Release run [48204279424](https://github.com/pcguest/atb/actions/runs/48204279424) failed the `Gold Release Gate (Layer C)` job at the `Run gold release gate` step (exit 2), and the `Release Gate` job also failed closed on its approval/configuration check; the publish job was skipped. `v2.0.1` supersedes it as the current 2.0.x source candidate.
+- **Source availability is not registry publication.** No 2.0.0 GitHub release, PyPI `atb-sdk` distribution, npm `@pcguest/atb-sdk` version, or Docker Hub image is published. The tag run's publish job was skipped, and `v2.0.1` publication remains a separate gated operation after merge, tag, manifest signing and approval; this entry does not claim any registry publication.
+
+### Changed
+- Coordinated release version `2.0.1` for the Go CLI, Python SDK, TypeScript SDK and embedded viewer, so their package metadata, runtime version constants and release tooling agree at one tag. Bundle NDJSON, RFC 8785 canonicalisation, SHA-256 chain hashes, signature records, manifest version support/defaults (read v1/v2/v3; write v1 by default, v3 for import), `schemas/event.v1.json`, `verify.report.v1` and HTTP route names are unchanged. This is a product/package patch, not a bundle-format or API-route change.
+
 ## [v2.0.0] - 2026-12-09
 
 ### Breaking Changes

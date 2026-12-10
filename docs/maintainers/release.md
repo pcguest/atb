@@ -284,6 +284,7 @@ sed -i '' 's/__version__ = "<OLD>"/__version__ = "<NEW>"/' sdk/python/atb/__init
 cd sdk/typescript
 npm version <NEW> --no-git-tag-version
 npm install --package-lock-only   # updates package-lock.json without touching node_modules
+sed -i '' 's/^export const SDK_VERSION = "<OLD>";/export const SDK_VERSION = "<NEW>";/' src/index.ts
 cd ../..
 ```
 
@@ -295,6 +296,11 @@ npm version <NEW> --no-git-tag-version
 npm install --package-lock-only
 cd ..
 ```
+
+### Security policy
+
+Update the supported-version table in `SECURITY.md` so `<NEW>` is the first
+`Yes` row and the superseded line is `No`.
 
 ### Verify agreement
 
@@ -347,11 +353,14 @@ git commit -m "chore(changelog): write v<NEW> block"
 
 git add cmd/atb/main.go sdk/python/pyproject.toml sdk/python/atb/__init__.py \
         sdk/typescript/package.json sdk/typescript/package-lock.json \
-        web/package.json web/package-lock.json
+        sdk/typescript/src/index.ts web/package.json web/package-lock.json
 git commit -m "chore(release): bump version strings to <NEW>"
 
-git add README.md
-git commit -m "docs(readme): bump badge and current release to v<NEW>"
+git add README.md SECURITY.md
+git commit -m "docs(release): bump badge, supported version and docs to v<NEW>"
+
+# Stage any other files changed by this release explicitly (for example docs/).
+# Do not use `git add -A`: .venv-release/ is not ignored.
 
 git push -u origin release/v<NEW>
 

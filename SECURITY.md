@@ -10,8 +10,11 @@ Security fixes are shipped on the current release tag only.
 
 | Version | Supported |
 | --- | --- |
-| `v2.0.0` | Yes |
-| `v1.18.1` and older | No |
+| `v2.0.1` | Yes |
+| `v2.0.0` and older | No |
+
+`v2.0.0` was tagged but its tag-triggered Gold Release Gate failed, so it was
+not published; `v2.0.1` supersedes it.
 
 ## Reporting a vulnerability
 

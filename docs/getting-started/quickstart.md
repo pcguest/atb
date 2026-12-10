@@ -150,15 +150,17 @@ ATB_LOCK_WAIT=10s atb snapshot ci_checkpoint
 
 ### Published packages and unreleased source
 
-As of **2026-11-08**, the latest [GitHub release](https://github.com/pcguest/atb/releases/latest),
+As of **2026-12-10**, the latest published [GitHub release](https://github.com/pcguest/atb/releases/latest),
 [PyPI SDK](https://pypi.org/project/atb-sdk/) and
 [npm SDK](https://www.npmjs.com/package/@pcguest/atb-sdk) are **1.18.1**. The
-repository's **2.0.0** version strings describe unreleased source; no 2.0.0 tag
-or registry package is recorded at this checkpoint. An in-tree version or
-changelog heading does not establish publication. Check those release/registry
-pages again when choosing a version; use documentation matching the installed
-build. Hosted CI and remote tag/registry state are not independently verified
-here; check them separately.
+`v2.0.0` tag exists at `fb0c7b6235b3589eca1d75ccff4177dbc353fa8e`, but its
+tag-triggered Release run failed the Gold Release Gate (Layer C), and no 2.0.0
+registry package is recorded. The repository's **2.0.1** version strings
+describe the current unreleased source candidate; a tag is source availability,
+not registry publication. An in-tree version or changelog heading does not
+establish publication. Check those release/registry pages again when choosing a
+version; use documentation matching the installed build. Hosted CI and remote
+tag/registry state are not independently verified here; check them separately.
 
 | Route | Local verification | Investigation UI |
 | --- | --- | --- |

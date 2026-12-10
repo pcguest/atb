@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	version         = "2.0.0"
+	version         = "2.0.1"
 	verifyAlgorithm = "SHA-256||RFC8785"
 )
 
